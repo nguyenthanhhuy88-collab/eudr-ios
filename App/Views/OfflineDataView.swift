@@ -6,6 +6,7 @@ import CoreLocation
 /// the map keeps working) with weak or no signal.
 struct OfflineDataView: View {
     @ObservedObject private var sync = SyncEngine.shared
+    @ObservedObject private var polygonSync = PolygonSync.shared
     @ObservedObject private var tilePack = TilePackManager.shared
     @StateObject private var location = LocationProvider()
 
@@ -29,6 +30,7 @@ struct OfflineDataView: View {
             }
             communeSection
             lotsSection
+            polygonsSection
             farmersSection
             mapSection
             storageSection
@@ -41,6 +43,9 @@ struct OfflineDataView: View {
             if phase == .done { refreshTick += 1 }
         }
         .onChange(of: sync.farmersPhase) { _, phase in
+            if phase == .done { refreshTick += 1 }
+        }
+        .onChange(of: polygonSync.phase) { _, phase in
             if phase == .done { refreshTick += 1 }
         }
         .confirmationDialog("Xóa toàn bộ dữ liệu offline?",
@@ -123,6 +128,72 @@ struct OfflineDataView: View {
             Label("Đồng bộ thửa đất", systemImage: "arrow.triangle.2.circlepath")
         }
         .disabled(sync.isSyncingLots || selectedProvince == nil)
+    }
+
+    // MARK: - Cadastral polygons (offline vector layer)
+
+    private var polygonsSection: some View {
+        Section {
+            if let commune = selectedCommune {
+                let count = store.polygonCount(communeCode: commune.code)
+                InfoRow(label: "Ranh giới trên máy",
+                        value: count > 0 ? "\(count) thửa" : "Chưa tải")
+                if count > 0 {
+                    InfoRow(label: "Tải lần cuối",
+                            value: Fmt.dateTime(store.metaDate(OfflineStore.MetaKey.polygonsSyncedAt)))
+                    InfoRow(label: "Dung lượng lớp ranh giới",
+                            value: Fmt.megabytes(store.polygonsSizeBytes()))
+                }
+                switch polygonSync.phase {
+                case .downloading(let bytes) where polygonSync.syncCommune == commune.code:
+                    VStack(alignment: .leading, spacing: 6) {
+                        ProgressView()
+                        Text("Đang tải ranh giới thửa đất… \(Fmt.megabytes(bytes))")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                        Button(role: .destructive) { polygonSync.cancel() } label: {
+                            Text("Hủy tải")
+                        }
+                    }
+                case .parsing where polygonSync.syncCommune == commune.code:
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Đang xử lý và lưu vào máy…")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                case .failed(let message) where polygonSync.syncCommune == commune.code:
+                    ErrorBanner(message: message)
+                    syncPolygonsButton(commune: commune)
+                default:
+                    syncPolygonsButton(commune: commune)
+                }
+                if count > 0 {
+                    Button(role: .destructive) {
+                        store.deletePolygons()
+                        refreshTick += 1
+                    } label: {
+                        Label("Xóa lớp ranh giới offline", systemImage: "trash")
+                    }
+                    .disabled(polygonSync.isSyncing)
+                }
+            } else {
+                Text("Chọn xã để tải lớp ranh giới thửa đất.").foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Lớp ranh giới thửa đất")
+        } footer: {
+            Text("Tải toàn bộ ranh giới thửa của xã về máy một lần (khoảng 5 MB) để bản đồ vẽ ranh giới tức thì, không phụ thuộc lớp địa chính trực tuyến chậm và dùng được khi mất sóng. Chạm chọn lô trên bản đồ cũng tra ngay trên máy. Trên bản đồ, bấm nút lưới để tắt/mở nhanh lớp thửa đất.")
+        }
+    }
+
+    private func syncPolygonsButton(commune: Commune) -> some View {
+        Button {
+            polygonSync.sync(communeCode: commune.code, communeName: commune.name)
+        } label: {
+            Label(store.polygonCount(communeCode: commune.code) > 0
+                  ? "Tải lại lớp ranh giới" : "Tải lớp ranh giới thửa đất",
+                  systemImage: "square.grid.3x3.fill")
+        }
+        .disabled(polygonSync.isSyncing)
     }
 
     // MARK: - Farmers
@@ -286,7 +357,7 @@ struct OfflineDataView: View {
 
     private var storageSection: some View {
         Section("Dung lượng trên máy") {
-            InfoRow(label: "Cơ sở dữ liệu (lô + nông hộ)",
+            InfoRow(label: "Cơ sở dữ liệu (lô + nông hộ + ranh giới)",
                     value: Fmt.megabytes(store.databaseSizeBytes()))
             InfoRow(label: "Ảnh bản đồ offline",
                     value: Fmt.megabytes(tilePack.diskSizeBytes))
@@ -299,6 +370,7 @@ struct OfflineDataView: View {
     private func deleteAll() {
         sync.cancelLotsSync()
         sync.cancelFarmersSync()
+        polygonSync.cancel()
         tilePack.deletePack()
         store.deleteAllOfflineData()
         refreshTick += 1

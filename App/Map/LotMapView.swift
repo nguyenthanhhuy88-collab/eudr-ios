@@ -22,6 +22,13 @@ final class MidpointAnnotation: MKPointAnnotation {
 
 final class CenterAnnotation: MKPointAnnotation {}
 
+/// Offline cadastral lot boundary (local vector layer). Carries the synced
+/// survey status so the renderer can tint fill by status when known.
+final class CadastralPolygon: MKPolygon {
+    var statusColorName: String?
+    var statusOriginal: String?
+}
+
 /// Large-hit-area annotation view for gloved/one-hand field use (≥44pt target).
 final class HandleAnnotationView: MKAnnotationView {
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
@@ -47,6 +54,14 @@ struct LotMapView: UIViewRepresentable {
     var mode: MapMode = .view
     var mapType: MKMapType = .satellite
     var showWMS: Bool = true
+    /// Offline vector cadastral layer (local polygons for the commune).
+    /// Rendered for the visible rect only, refreshed debounced on pan/zoom.
+    var showOfflinePolygons: Bool = false
+    /// Commune whose stored polygons to render (nil → none).
+    var polygonCommuneCode: String? = nil
+    /// Current lot's tt — skipped in the cadastral layer because the
+    /// reference/editable ring already highlights it.
+    var excludeTT: Int? = nil
     /// Esri satellite base served from the offline tile pack when present
     /// (online Esri fallback per missing tile). Replaces MapKit base.
     var useOfflineBase: Bool = false
@@ -110,6 +125,9 @@ struct LotMapView: UIViewRepresentable {
         private var wmsOverlay: WMSTileOverlay?
         private var offlineOverlay: OfflineTileOverlay?
         private var boundaryOverlays: [MKPolygon] = []
+        private var cadastralOverlays: [CadastralPolygon] = []
+        private var cadastralLoadWork: DispatchWorkItem?
+        private var cadastralLoadGeneration = 0
         private var referenceOverlays: [MKPolygon] = []
         private var editableOverlay: MKPolygon?
         private var editableLine: MKPolyline?
@@ -125,6 +143,8 @@ struct LotMapView: UIViewRepresentable {
         private var lastMode: MapMode?
         private var lastMapType: MKMapType?
         private var lastShowWMS: Bool?
+        private var lastShowOfflinePolygons: Bool?
+        private var lastPolygonCommune: String?
         private var lastUseOfflineBase: Bool?
         private var lastFollowUser: Bool?
         private var lastRegionKey: String?
@@ -171,6 +191,20 @@ struct LotMapView: UIViewRepresentable {
                 } else if let overlay = wmsOverlay {
                     map.removeOverlay(overlay)
                     wmsOverlay = nil
+                }
+            }
+
+            if lastShowOfflinePolygons != view.showOfflinePolygons
+                || lastPolygonCommune != view.polygonCommuneCode {
+                lastShowOfflinePolygons = view.showOfflinePolygons
+                lastPolygonCommune = view.polygonCommuneCode
+                if view.showOfflinePolygons {
+                    scheduleCadastralLoad(on: map, immediate: true)
+                } else {
+                    cadastralLoadWork?.cancel()
+                    cadastralLoadGeneration += 1
+                    map.removeOverlays(cadastralOverlays)
+                    cadastralOverlays = []
                 }
             }
 
@@ -405,6 +439,101 @@ struct LotMapView: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
             parent.onCenterChange?(mapView.centerCoordinate)
+            if parent.showOfflinePolygons {
+                scheduleCadastralLoad(on: mapView, immediate: false)
+            }
+        }
+
+        /// Query stored polygons intersecting the visible rect (padded),
+        /// off the main thread; replace overlays on main. Debounced 150ms
+        /// after pan/zoom so a fling doesn't spam SQLite + overlay rebuilds.
+        private func scheduleCadastralLoad(on map: MKMapView, immediate: Bool) {
+            cadastralLoadWork?.cancel()
+            cadastralLoadGeneration += 1
+            let generation = cadastralLoadGeneration
+            let work = DispatchWorkItem { [weak self, weak map] in
+                guard let self, let map else { return }
+                self.loadCadastralPolygons(on: map, generation: generation)
+            }
+            cadastralLoadWork = work
+            if immediate {
+                DispatchQueue.main.async(execute: work)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+            }
+        }
+
+        private func loadCadastralPolygons(on map: MKMapView, generation: Int) {
+            guard parent.showOfflinePolygons,
+                  let commune = parent.polygonCommuneCode else { return }
+            let region = MKCoordinateRegion(map.visibleMapRect)
+            let latPad = region.span.latitudeDelta * 0.25
+            let lonPad = region.span.longitudeDelta * 0.25
+            let minLat = region.center.latitude - region.span.latitudeDelta / 2 - latPad
+            let maxLat = region.center.latitude + region.span.latitudeDelta / 2 + latPad
+            let minLon = region.center.longitude - region.span.longitudeDelta / 2 - lonPad
+            let maxLon = region.center.longitude + region.span.longitudeDelta / 2 + lonPad
+            let excludeTT = parent.excludeTT
+            Task.detached(priority: .userInitiated) { [weak self] in
+                // Cap 600, largest first (store orders by area DESC): when
+                // zoomed far out the big lots show; zooming in reveals all.
+                let rows = OfflineStore.shared.polygons(
+                    communeCode: commune,
+                    minLat: minLat, maxLat: maxLat,
+                    minLon: minLon, maxLon: maxLon,
+                    limit: 600)
+                await MainActor.run { [weak self] in
+                    guard let self, let map = self.mapView,
+                          generation == self.cadastralLoadGeneration,
+                          self.parent.showOfflinePolygons else { return }
+                    self.applyCadastralPolygons(rows, excludeTT: excludeTT, on: map)
+                }
+            }
+        }
+
+        private func applyCadastralPolygons(_ rows: [OfflineStore.CadastralPolygonData],
+                                            excludeTT: Int?,
+                                            on map: MKMapView) {
+            map.removeOverlays(cadastralOverlays)
+            var overlays: [CadastralPolygon] = []
+            overlays.reserveCapacity(rows.count)
+            for row in rows where row.tt != excludeTT {
+                for part in row.parts {
+                    guard let outer = part.first, outer.count >= 3 else { continue }
+                    let outerCoords = outer.map {
+                        CLLocationCoordinate2D(latitude: $0[1], longitude: $0[0])
+                    }
+                    let holes = part.dropFirst()
+                        .filter { $0.count >= 3 }
+                        .map { ring in
+                            MKPolygon(coordinates: ring.map {
+                                CLLocationCoordinate2D(latitude: $0[1], longitude: $0[0])
+                            }, count: ring.count)
+                        }
+                    let polygon = CadastralPolygon(
+                        coordinates: outerCoords,
+                        count: outerCoords.count,
+                        interiorPolygons: holes.isEmpty ? nil : holes)
+                    polygon.title = "cadastral"
+                    polygon.statusColorName = row.statusColor
+                    polygon.statusOriginal = row.statusOriginal
+                    overlays.append(polygon)
+                }
+            }
+            cadastralOverlays = overlays
+            // Keep cadastral above base/WMS/boundary but below the
+            // reference + editable rings of the lot being surveyed.
+            if let reference = referenceOverlays.first {
+                for overlay in overlays {
+                    map.insertOverlay(overlay, below: reference)
+                }
+            } else if let editable = editableOverlay {
+                for overlay in overlays {
+                    map.insertOverlay(overlay, below: editable)
+                }
+            } else {
+                map.addOverlays(overlays)
+            }
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
@@ -414,6 +543,16 @@ struct LotMapView: UIViewRepresentable {
             if let polygon = overlay as? MKPolygon {
                 let renderer = MKPolygonRenderer(polygon: polygon)
                 switch polygon.title {
+                case "cadastral":
+                    renderer.strokeColor = UIColor.systemCyan.withAlphaComponent(0.9)
+                    renderer.lineWidth = 1.5
+                    if let cadastral = polygon as? CadastralPolygon,
+                       let tint = Self.statusTint(colorName: cadastral.statusColorName,
+                                                  original: cadastral.statusOriginal) {
+                        renderer.fillColor = tint.withAlphaComponent(0.20)
+                    } else {
+                        renderer.fillColor = UIColor.white.withAlphaComponent(0.08)
+                    }
                 case "boundary":
                     renderer.strokeColor = UIColor.white.withAlphaComponent(0.95)
                     renderer.lineWidth = 2
@@ -580,6 +719,27 @@ struct LotMapView: UIViewRepresentable {
                 }
             }
             return best?.0
+        }
+
+        /// Bootstrap-style status color name (or status key) → map tint.
+        private static func statusTint(colorName: String?, original: String?) -> UIColor? {
+            switch (colorName ?? "").lowercased() {
+            case "primary": return .systemBlue
+            case "info": return .systemTeal
+            case "success": return .systemGreen
+            case "warning": return .systemOrange
+            case "danger": return .systemRed
+            case "secondary", "dark": return .systemGray
+            default:
+                switch original {
+                case "assigned": return .systemBlue
+                case "pending": return .systemTeal
+                case "pending_approval": return .systemOrange
+                case "accepted": return .systemGreen
+                case "rejected": return .systemRed
+                default: return nil
+                }
+            }
         }
 
         // MARK: Handle images

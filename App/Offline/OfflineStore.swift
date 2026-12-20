@@ -57,6 +57,15 @@ final class OfflineStore: @unchecked Sendable {
             search_text TEXT, raw_json TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_farmers_commune ON farmers(commune_c);
+        CREATE TABLE IF NOT EXISTS lot_polygons(
+            tt INTEGER PRIMARY KEY,
+            code TEXT, commune_c TEXT, commune_name TEXT,
+            owner TEXT, land_type TEXT, area REAL,
+            min_lat REAL, max_lat REAL, min_lon REAL, max_lon REAL,
+            rings_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_polygons_commune_bbox
+            ON lot_polygons(commune_c, min_lat, max_lat, min_lon, max_lon);
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
         """)
     }
@@ -76,6 +85,10 @@ final class OfflineStore: @unchecked Sendable {
         static let selectedProvince = "selected_province_c"
         static let selectedCommune = "selected_commune_c"
         static let selectedCommuneName = "selected_commune_name"
+        static let polygonsCommune = "polygons_commune_c"
+        static let polygonsCommuneName = "polygons_commune_name"
+        static let polygonsSyncedAt = "polygons_synced_at"
+        static let polygonsCount = "polygons_count"
     }
 
     func meta(_ key: String) -> String? {
@@ -266,6 +279,203 @@ final class OfflineStore: @unchecked Sendable {
         }
     }
 
+    // MARK: - Cadastral polygons (offline vector layer, WFS GeoJSON)
+
+    /// One lot boundary ready for storage. `ringsJSON` is a compact nested
+    /// array: polygon parts → rings (outer first, then holes) → [lon, lat]
+    /// pairs, coordinates rounded to 7 decimals at import.
+    struct PolygonRecord {
+        var tt: Int
+        var code: String?
+        var communeCode: String
+        var communeName: String?
+        var owner: String?
+        var landType: String?
+        var area: Double?
+        var minLat: Double
+        var maxLat: Double
+        var minLon: Double
+        var maxLon: Double
+        var ringsJSON: String
+    }
+
+    /// A stored boundary decoded for rendering / identify, joined with the
+    /// synced lot's survey status when available (tint color on the map).
+    struct CadastralPolygonData {
+        var tt: Int
+        var code: String?
+        var communeName: String?
+        var owner: String?
+        var landType: String?
+        var area: Double?
+        var statusColor: String?
+        var statusOriginal: String?
+        /// Polygon parts → rings (outer first, then holes) → [lon, lat].
+        var parts: [[[[Double]]]]
+    }
+
+    /// Atomically replace all polygons of a commune (single transaction;
+    /// a failed download/parse never reaches here, old data survives).
+    /// Only one commune's polygons are kept on device at a time — syncing a
+    /// new commune replaces the previous one, like the farmer list.
+    func replacePolygons(communeCode: String, communeName: String?,
+                         records: [PolygonRecord]) {
+        queue.sync {
+            exec("BEGIN IMMEDIATE TRANSACTION")
+            exec("DELETE FROM lot_polygons")
+            for r in records {
+                run("""
+                INSERT OR REPLACE INTO lot_polygons(tt,code,commune_c,commune_name,
+                    owner,land_type,area,min_lat,max_lat,min_lon,max_lon,rings_json)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                """, binds: [
+                    .int(Int64(r.tt)), .text(r.code), .text(r.communeCode),
+                    .text(r.communeName), .text(r.owner), .text(r.landType),
+                    .double(r.area), .double(r.minLat), .double(r.maxLat),
+                    .double(r.minLon), .double(r.maxLon), .text(r.ringsJSON),
+                ])
+            }
+            exec("COMMIT")
+        }
+        setMeta(MetaKey.polygonsCommune, communeCode)
+        setMeta(MetaKey.polygonsCommuneName, communeName)
+        setMeta(MetaKey.polygonsCount, "\(records.count)")
+        setMetaDate(MetaKey.polygonsSyncedAt, Date())
+    }
+
+    func polygonCount(communeCode: String) -> Int {
+        queue.sync {
+            scalarInt("SELECT COUNT(*) FROM lot_polygons WHERE commune_c=?",
+                      binds: [.text(communeCode)])
+        }
+    }
+
+    func hasPolygons(communeCode: String) -> Bool {
+        polygonCount(communeCode: communeCode) > 0
+    }
+
+    /// Polygons intersecting a lat/lon bbox, largest first, capped — the map
+    /// calls this (debounced, off main) for the visible rect. Status color
+    /// comes from the synced lots table when that sync has run.
+    func polygons(communeCode: String,
+                  minLat: Double, maxLat: Double,
+                  minLon: Double, maxLon: Double,
+                  limit: Int = 600) -> [CadastralPolygonData] {
+        queryPolygons("""
+            SELECT p.tt,p.code,p.commune_name,p.owner,p.land_type,p.area,
+                   l.status_color,l.status_original,p.rings_json
+            FROM lot_polygons p
+            LEFT JOIN lots l ON l.tt = p.tt AND l.commune_c = p.commune_c
+            WHERE p.commune_c=?
+              AND p.max_lat>=? AND p.min_lat<=?
+              AND p.max_lon>=? AND p.min_lon<=?
+            ORDER BY p.area DESC
+            LIMIT ?
+            """, binds: [.text(communeCode),
+                         .double(minLat), .double(maxLat),
+                         .double(minLon), .double(maxLon),
+                         .int(Int64(limit))])
+    }
+
+    /// Bbox candidates for point-in-polygon identify at a tap coordinate.
+    func polygonCandidates(communeCode: String,
+                           latitude: Double, longitude: Double) -> [CadastralPolygonData] {
+        queryPolygons("""
+            SELECT p.tt,p.code,p.commune_name,p.owner,p.land_type,p.area,
+                   l.status_color,l.status_original,p.rings_json
+            FROM lot_polygons p
+            LEFT JOIN lots l ON l.tt = p.tt AND l.commune_c = p.commune_c
+            WHERE p.commune_c=?
+              AND p.min_lat<=? AND p.max_lat>=?
+              AND p.min_lon<=? AND p.max_lon>=?
+            ORDER BY p.area ASC
+            """, binds: [.text(communeCode),
+                         .double(latitude), .double(latitude),
+                         .double(longitude), .double(longitude)])
+    }
+
+    func deletePolygons() {
+        queue.sync { exec("DELETE FROM lot_polygons; VACUUM;") }
+        setMeta(MetaKey.polygonsCommune, nil)
+        setMeta(MetaKey.polygonsCommuneName, nil)
+        setMeta(MetaKey.polygonsCount, nil)
+        setMetaDate(MetaKey.polygonsSyncedAt, nil)
+    }
+
+    /// Approximate on-device size of the polygon layer (rings payload).
+    func polygonsSizeBytes() -> Int64 {
+        queue.sync {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(
+                db, "SELECT COALESCE(SUM(LENGTH(rings_json)),0) FROM lot_polygons",
+                -1, &stmt, nil) == SQLITE_OK,
+                sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+            return sqlite3_column_int64(stmt, 0)
+        }
+    }
+
+    private func queryPolygons(_ sql: String, binds: [Bind]) -> [CadastralPolygonData] {
+        let rows: [CadastralPolygonData] = queue.sync {
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            for (index, bind) in binds.enumerated() {
+                let i = Int32(index + 1)
+                switch bind {
+                case .text(let value): bindText(stmt, i, value)
+                case .int(let value):
+                    if let value { sqlite3_bind_int64(stmt, i, value) }
+                    else { sqlite3_bind_null(stmt, i) }
+                case .double(let value):
+                    if let value { sqlite3_bind_double(stmt, i, value) }
+                    else { sqlite3_bind_null(stmt, i) }
+                }
+            }
+            var result: [CadastralPolygonData] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let ringsJSON = columnText(stmt, 8) ?? "[]"
+                result.append(CadastralPolygonData(
+                    tt: Int(sqlite3_column_int64(stmt, 0)),
+                    code: columnText(stmt, 1),
+                    communeName: columnText(stmt, 2),
+                    owner: columnText(stmt, 3),
+                    landType: columnText(stmt, 4),
+                    area: sqlite3_column_type(stmt, 5) == SQLITE_NULL
+                        ? nil : sqlite3_column_double(stmt, 5),
+                    statusColor: columnText(stmt, 6),
+                    statusOriginal: columnText(stmt, 7),
+                    parts: Self.decodeRings(ringsJSON)
+                ))
+            }
+            return result
+        }
+        return rows
+    }
+
+    /// rings_json → parts → rings → [lon, lat] pairs.
+    static func decodeRings(_ json: String) -> [[[[Double]]]] {
+        guard let data = json.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data)
+        else { return [] }
+        if let parts = obj as? [[[[Double]]]] { return parts }
+        // Fallback: walk NSNumber arrays manually (bridging quirks).
+        guard let rawParts = obj as? [Any] else { return [] }
+        return rawParts.compactMap { part in
+            guard let rings = part as? [Any] else { return nil }
+            return rings.compactMap { ring in
+                guard let points = ring as? [Any] else { return nil }
+                return points.compactMap { point in
+                    guard let pair = point as? [Any], pair.count >= 2,
+                          let lon = (pair[0] as? NSNumber)?.doubleValue,
+                          let lat = (pair[1] as? NSNumber)?.doubleValue
+                    else { return nil }
+                    return [lon, lat]
+                }
+            }
+        }
+    }
+
     // MARK: - Provinces cache + selection
 
     func cacheProvinces(rawJSON: Data) {
@@ -297,7 +507,7 @@ final class OfflineStore: @unchecked Sendable {
 
     func deleteAllOfflineData() {
         queue.sync {
-            exec("DELETE FROM lots; DELETE FROM farmers; DELETE FROM meta; VACUUM;")
+            exec("DELETE FROM lots; DELETE FROM farmers; DELETE FROM lot_polygons; DELETE FROM meta; VACUUM;")
         }
     }
 

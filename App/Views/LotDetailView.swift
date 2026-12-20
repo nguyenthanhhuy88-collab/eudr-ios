@@ -24,7 +24,17 @@ struct LotDetailView: View {
     @State private var mapCenter: CLLocationCoordinate2D?
     @State private var mode: MapMode = .view
     @State private var mapType: MKMapType = .satellite
+    /// Master switch for the whole lot-boundary layer (vector offline +
+    /// WMS). One-tap quick button on the map; persisted across launches.
+    /// Off → satellite + current lot ring only.
+    @AppStorage("lotLayerEnabled") private var lotLayerEnabled = true
+    /// Source toggles inside the layer menu. Defaults applied once in
+    /// applyLayerDefaults(): offline vector ON, WMS OFF when local
+    /// polygons exist (ON when they don't, as the online fallback).
+    @State private var showOfflinePolygons = true
     @State private var showWMS = true
+    @State private var layerDefaultsApplied = false
+    @State private var hasLocalPolygons = false
     /// Default to the offline Esri base when a tile pack has been downloaded.
     @State private var useOfflineBase = TilePackManager.hasDownloadedPack
     @State private var showBoundary = true
@@ -51,6 +61,10 @@ struct LotDetailView: View {
     @State private var overlapPrompt: OverlapResult?
 
     private var tt: Int { item.landUseStatusDataId ?? item.lot?.id ?? item.id }
+    private var communeCode: String? {
+        detail?.communeCode ?? item.lot?.communeCode
+            ?? OfflineStore.shared.meta(OfflineStore.MetaKey.selectedCommune)
+    }
     private var lotCode: String { detail?.code ?? item.lot?.code ?? "Lô #\(tt)" }
     private var status: StatusObject? { item.status ?? detail?.taskDetail?.status }
     private var readoutVertices: [CLLocationCoordinate2D] { liveVertices ?? vertices }
@@ -72,7 +86,10 @@ struct LotDetailView: View {
                 centerPoint: $centerPoint,
                 mode: readOnly ? .identify : mode,
                 mapType: mapType,
-                showWMS: showWMS,
+                showWMS: lotLayerEnabled && showWMS,
+                showOfflinePolygons: lotLayerEnabled && showOfflinePolygons && hasLocalPolygons,
+                polygonCommuneCode: communeCode,
+                excludeTT: tt,
                 useOfflineBase: useOfflineBase,
                 followUser: followUser,
                 regionKey: lotCode,
@@ -109,7 +126,11 @@ struct LotDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
         .task { await load() }
-        .onAppear { location.start() }
+        .onAppear {
+            location.start()
+            refreshLocalPolygons()
+            applyLayerDefaults()
+        }
         .onDisappear { location.stop() }
         .onChange(of: verticesKey) { _, _ in
             // vertices themselves aren't Equatable; track via key + snapshot.
@@ -170,6 +191,19 @@ struct LotDetailView: View {
             ?? TaskDetail(id: 0)
         decoded.lot = lot
         return decoded
+    }
+
+    /// Build the identify-sheet model from a stored offline polygon.
+    private static func lotData(from polygon: OfflineStore.CadastralPolygonData) -> LotData {
+        var json: [String: Any] = ["id": polygon.tt, "tt": polygon.tt]
+        if let code = polygon.code { json["code"] = code }
+        if let owner = polygon.owner { json["owner"] = owner }
+        if let area = polygon.area { json["area"] = area }
+        if let landType = polygon.landType { json["land_type"] = landType }
+        if let commune = polygon.communeName { json["commune"] = commune }
+        let data = (try? JSONSerialization.data(withJSONObject: json)) ?? Data()
+        return (try? JSONDecoder().decode(LotData.self, from: data))
+            ?? LotData(id: polygon.tt)
     }
 
     private var overlapAlertBinding: Binding<Bool> {
@@ -246,8 +280,24 @@ struct LotDetailView: View {
                 Toggle(isOn: $useOfflineBase) {
                     Label("Bản đồ offline (Esri)", systemImage: "internaldrive.fill")
                 }
+                Toggle(isOn: $lotLayerEnabled) {
+                    Label("Lớp thửa đất", systemImage: "square.grid.3x3.fill")
+                }
+                Toggle(isOn: $showOfflinePolygons) {
+                    Label("Ranh giới thửa (offline)", systemImage: "internaldrive.fill")
+                }
+                .disabled(!hasLocalPolygons)
+                .onChange(of: showOfflinePolygons) { _, on in
+                    UserDefaults.standard.set(on, forKey: "showOfflinePolygons")
+                }
                 Toggle(isOn: $showWMS) {
-                    Label("Lớp địa chính", systemImage: "square.grid.3x3.fill")
+                    Label("Lớp địa chính (WMS trực tuyến)", systemImage: "antenna.radiowaves.left.and.right")
+                }
+                .onChange(of: showWMS) { _, on in
+                    UserDefaults.standard.set(on, forKey: "showWMSLayer")
+                }
+                if !hasLocalPolygons {
+                    Text("Chưa tải ranh giới offline — vào Tài khoản → Dữ liệu offline để tải lớp ranh giới thửa đất.")
                 }
                 Toggle(isOn: $showBoundary) {
                     Label("Ranh giới hành chính", systemImage: "square.dashed")
@@ -256,6 +306,17 @@ struct LotDetailView: View {
                 controlIcon("square.3.layers.3d.fill")
             }
             .accessibilityLabel("Lớp bản đồ")
+
+            // One-tap master switch for the lot-boundary layer.
+            Button {
+                lotLayerEnabled.toggle()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } label: {
+                controlIcon(lotLayerEnabled ? "square.grid.3x3.fill" : "square.grid.3x3",
+                            active: lotLayerEnabled)
+            }
+            .accessibilityLabel(lotLayerEnabled
+                                ? "Tắt lớp thửa đất" : "Bật lớp thửa đất")
 
             Button {
                 location.requestLocation()
@@ -693,6 +754,7 @@ struct LotDetailView: View {
                let lon = result.garden?.lon?.value ?? result.lon?.value {
                 centerPoint = CLLocationCoordinate2D(latitude: lat, longitude: lon)
             }
+            refreshLocalPolygons()
             await loadBoundary()
         } catch {
             errorMessage = error.localizedDescription
@@ -756,7 +818,54 @@ struct LotDetailView: View {
         }
     }
 
+    private func refreshLocalPolygons() {
+        guard let communeCode else {
+            hasLocalPolygons = false
+            return
+        }
+        hasLocalPolygons = OfflineStore.shared.hasPolygons(communeCode: communeCode)
+    }
+
+    /// First-open defaults: offline vector ON; WMS OFF when local polygons
+    /// exist (vector replaces it), ON otherwise. User choices persist.
+    private func applyLayerDefaults() {
+        guard !layerDefaultsApplied else { return }
+        layerDefaultsApplied = true
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "showOfflinePolygons") != nil {
+            showOfflinePolygons = defaults.bool(forKey: "showOfflinePolygons")
+        } else {
+            showOfflinePolygons = true
+        }
+        if defaults.object(forKey: "showWMSLayer") != nil {
+            showWMS = defaults.bool(forKey: "showWMSLayer")
+        } else {
+            showWMS = !hasLocalPolygons
+        }
+    }
+
     private func identify(at coord: CLLocationCoordinate2D) async {
+        // Local vector layer first: instant + works offline.
+        if hasLocalPolygons, let communeCode {
+            let found = await Task.detached(priority: .userInitiated) {
+                OfflineStore.shared
+                    .polygonCandidates(communeCode: communeCode,
+                                       latitude: coord.latitude,
+                                       longitude: coord.longitude)
+                    .first {
+                        PolygonGeometry.contains($0.parts,
+                                                 latitude: coord.latitude,
+                                                 longitude: coord.longitude)
+                    }
+            }.value
+            if let found {
+                identifiedLot = Self.lotData(from: found)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } else {
+                infoMessage = "Không có thửa nào tại điểm này (theo ranh giới offline đã tải)."
+            }
+            return
+        }
         do {
             let found: LotData = try await APIClient.shared.get(
                 "/api/land-use-status-data/find-at-point",

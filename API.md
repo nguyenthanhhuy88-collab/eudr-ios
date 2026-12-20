@@ -82,6 +82,15 @@ WMS https://eudrlamdong.vn/geoserver/_2025_EUDR/wms?service=WMS&request=GetMap
 WFS https://eudrlamdong.vn/geoserver/_2025_EUDR/ows?service=WFS&version=1.1.0&request=GetFeature
   &typeName=_2025_EUDR:land_use_status_data&outputFormat=application/json&srsName=EPSG:4326
   &maxFeatures=100&CQL_FILTER=tt={tt}
+WFS bulk per commune VERIFIED 20/12/2026 (public, no auth):
+  GET /geoserver/_2025_EUDR/ows?service=WFS&version=1.1.0&request=GetFeature
+  &typeName=_2025_EUDR:land_use_status_data&outputFormat=application/json
+  &srsName=EPSG:4326&CQL_FILTER=commune_c={code}
+  Đam Rông 4 (24853): 4,824 features, ~5.3 MB, ~4 s. Feature geometry
+  MultiPolygon (lon/lat), properties {tt, code, land_type, area,
+  province_c, commune_c, province, commune, lat, lon, owner, risk_level,
+  spatial_mode}. App stores these in SQLite lot_polygons as the offline
+  vector cadastral layer (replaces slow WMS tiles when present).
 Satellite base on web: Google mt0-3 tiles. App: MapKit satellite + WMS overlay + WKT polygon.
 GET /admin/survey/garden-points?commune_c&east&north&south&west&zoom -> 403 for surveyor role. DO NOT USE.
 

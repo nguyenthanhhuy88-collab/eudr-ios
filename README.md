@@ -61,6 +61,19 @@ API contract: see [API.md](API.md) (mapped from the web system 2026-12-20).
     where it stopped. Best run once on Wi-Fi. The Nông dân tab then lists
     the commune's farmers from the device (name/phone/CCCD search) with a
     toggle back to the online system-wide list.
+  - **Lớp ranh giới thửa đất (vector offline)**: one download of the
+    commune's cadastral boundaries from the public GeoServer WFS
+    (`land_use_status_data` GeoJSON, EPSG:4326; Đam Rông 4 ≈ 4,824 lots /
+    5.3 MB) into SQLite (`lot_polygons`, bbox-indexed, rings simplified
+    when >200 points). The lot map then renders boundaries from local
+    vectors for the visible rect (debounced, capped 600 largest-first,
+    status-tinted when lots are synced) instead of the slow WMS tiles;
+    tap-identify is point-in-polygon on device, instant and offline.
+    One-tap grid button on the map toggles the whole lot layer
+    (vector + WMS, persisted); the layers menu has the master switch plus
+    per-source toggles (offline vector default ON, WMS default OFF once
+    local polygons exist, still available as online fallback). Only one
+    commune's polygons are kept at a time.
   - **Bản đồ vệ tinh offline**: Esri World Imagery tile pack, zoom 13–17,
     radius 3/5/10/15 km around the commune center (or current GPS), with
     size estimate (~25 KB/tile), progress, cancel/resume (existing tiles
