@@ -280,7 +280,7 @@ final class OfflineTileOverlay: MKTileOverlay {
         canReplaceMapContent = true
         tileSize = CGSize(width: 256, height: 256)
         minimumZ = 12
-        maximumZ = 19
+        maximumZ = 17 // Esri has no imagery past z17 here; z18+ returns a "Map data not yet available" placeholder. MapKit scales z17 tiles up.
     }
 
     convenience init() {
@@ -297,7 +297,13 @@ final class OfflineTileOverlay: MKTileOverlay {
         let remote = TileStore.remoteURL(z: path.z, x: path.x, y: path.y)
         URLSession.shared.dataTask(with: remote) { data, response, error in
             if let http = response as? HTTPURLResponse, http.statusCode == 200,
-               let data, !data.isEmpty {
+               let data, data.count > 1024 {
+                // Cache-on-browse: every tile viewed is kept in the app's
+                // offline store, so revisiting an area needs no download.
+                try? FileManager.default.createDirectory(
+                    at: fileURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+                try? data.write(to: fileURL, options: .atomic)
                 result(data, nil)
             } else {
                 result(nil, error ?? URLError(.badServerResponse))
