@@ -12,6 +12,7 @@ struct LotDetailView: View {
     var readOnly: Bool = false
 
     @StateObject private var location = LocationProvider()
+    @ObservedObject private var polygonSync = PolygonSync.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var detail: LotDetail?
@@ -89,7 +90,6 @@ struct LotDetailView: View {
                 showWMS: lotLayerEnabled && showWMS,
                 showOfflinePolygons: lotLayerEnabled && showOfflinePolygons && hasLocalPolygons,
                 polygonCommuneCode: communeCode,
-                excludeTT: tt,
                 useOfflineBase: useOfflineBase,
                 followUser: followUser,
                 regionKey: lotCode,
@@ -111,6 +111,7 @@ struct LotDetailView: View {
 
             VStack {
                 topBar
+                polygonSyncPill
                 HStack(alignment: .top) {
                     Spacer()
                     floatingControls
@@ -130,6 +131,31 @@ struct LotDetailView: View {
             location.start()
             refreshLocalPolygons()
             applyLayerDefaults()
+            autoSyncPolygons()
+        }
+        .onChange(of: polygonSync.phase) { _, phase in
+            guard polygonSync.syncCommune == communeCode else { return }
+            switch phase {
+            case .done:
+                refreshLocalPolygons()
+                // Local layer is in: it replaces the slow WMS unless the
+                // user explicitly chose to keep WMS on.
+                if UserDefaults.standard.object(forKey: "showWMSLayer") == nil {
+                    showWMS = false
+                }
+                if UserDefaults.standard.object(forKey: "showOfflinePolygons") == nil {
+                    showOfflinePolygons = true
+                }
+            case .failed:
+                refreshLocalPolygons()
+                // Subtle fallback: keep the online WMS layer visible.
+                if !hasLocalPolygons,
+                   UserDefaults.standard.object(forKey: "showWMSLayer") == nil {
+                    showWMS = true
+                }
+            default:
+                break
+            }
         }
         .onDisappear { location.stop() }
         .onChange(of: verticesKey) { _, _ in
@@ -297,7 +323,7 @@ struct LotDetailView: View {
                     UserDefaults.standard.set(on, forKey: "showWMSLayer")
                 }
                 if !hasLocalPolygons {
-                    Text("Chưa tải ranh giới offline — vào Tài khoản → Dữ liệu offline để tải lớp ranh giới thửa đất.")
+                    Text("Lớp ranh giới thửa đất tự tải về máy khi mở bản đồ; trong lúc chờ, lớp địa chính trực tuyến được dùng thay.")
                 }
                 Toggle(isOn: $showBoundary) {
                     Label("Ranh giới hành chính", systemImage: "square.dashed")
@@ -755,6 +781,7 @@ struct LotDetailView: View {
                 centerPoint = CLLocationCoordinate2D(latitude: lat, longitude: lon)
             }
             refreshLocalPolygons()
+            autoSyncPolygons()
             await loadBoundary()
         } catch {
             errorMessage = error.localizedDescription
@@ -844,7 +871,54 @@ struct LotDetailView: View {
         }
     }
 
+    /// The lot layer is part of the map base: fetch the commune's
+    /// boundaries in the background if missing/stale, no manual step.
+    private func autoSyncPolygons() {
+        guard let communeCode else { return }
+        polygonSync.autoSyncIfNeeded(
+            communeCode: communeCode,
+            communeName: detail?.commune ?? item.lot?.commune)
+    }
+
+    /// Small non-blocking indicator while the lot layer downloads, plus a
+    /// subtle notice if it failed and the online layer is the fallback.
+    @ViewBuilder
+    private var polygonSyncPill: some View {
+        if polygonSync.syncCommune == communeCode {
+            switch polygonSync.phase {
+            case .downloading(let bytes):
+                syncPill(text: "Đang tải lớp thửa đất… \(Fmt.megabytes(bytes))",
+                         systemImage: nil)
+            case .parsing:
+                syncPill(text: "Đang xử lý lớp thửa đất…", systemImage: nil)
+            case .failed where !hasLocalPolygons:
+                syncPill(text: "Chưa tải được lớp thửa đất offline — đang dùng lớp trực tuyến.",
+                         systemImage: "exclamationmark.triangle.fill")
+            default:
+                EmptyView()
+            }
+        }
+    }
+
+    private func syncPill(text: String, systemImage: String?) -> some View {
+        HStack(spacing: 8) {
+            if let systemImage {
+                Image(systemName: systemImage).foregroundStyle(.orange)
+            } else {
+                ProgressView().controlSize(.small)
+            }
+            Text(text).font(.caption.weight(.medium))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.regularMaterial, in: Capsule())
+        .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
+        .padding(.top, 6)
+    }
+
     private func identify(at coord: CLLocationCoordinate2D) async {
+        errorMessage = nil
+        infoMessage = nil
         // Local vector layer first: instant + works offline.
         if hasLocalPolygons, let communeCode {
             let found = await Task.detached(priority: .userInitiated) {
@@ -867,7 +941,9 @@ struct LotDetailView: View {
             return
         }
         do {
-            let found: LotData = try await APIClient.shared.get(
+            // data may be null when the tap is outside every lot — that is
+            // a normal "no lot here", not a server/decode error.
+            let found: LotData? = try await APIClient.shared.getOptional(
                 "/api/land-use-status-data/find-at-point",
                 query: [
                     "lon": "\(coord.longitude)",
@@ -876,8 +952,12 @@ struct LotDetailView: View {
                     "commune_c": detail?.communeCode ?? item.lot?.communeCode ?? "",
                 ]
             )
-            identifiedLot = found
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            if let found {
+                identifiedLot = found
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } else {
+                infoMessage = "Không có thửa đất tại điểm này."
+            }
         } catch {
             errorMessage = error.localizedDescription
         }

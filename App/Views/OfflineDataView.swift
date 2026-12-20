@@ -169,6 +169,7 @@ struct OfflineDataView: View {
                 if count > 0 {
                     Button(role: .destructive) {
                         store.deletePolygons()
+                        CadastralTileOverlay.invalidateCache(communeCode: commune.code)
                         refreshTick += 1
                     } label: {
                         Label("Xóa lớp ranh giới offline", systemImage: "trash")
@@ -181,7 +182,7 @@ struct OfflineDataView: View {
         } header: {
             Text("Lớp ranh giới thửa đất")
         } footer: {
-            Text("Tải toàn bộ ranh giới thửa của xã về máy một lần (khoảng 5 MB) để bản đồ vẽ ranh giới tức thì, không phụ thuộc lớp địa chính trực tuyến chậm và dùng được khi mất sóng. Chạm chọn lô trên bản đồ cũng tra ngay trên máy. Trên bản đồ, bấm nút lưới để tắt/mở nhanh lớp thửa đất.")
+            Text("Lớp ranh giới thửa đất tự tải về máy khi mở bản đồ lô (khoảng 5 MB/xã) và được vẽ sẵn thành ảnh đệm trong app, nên kéo/zoom tức thì, không phụ thuộc lớp địa chính trực tuyến chậm và dùng được khi mất sóng. Chạm chọn lô trên bản đồ cũng tra ngay trên máy. Mục này để tải lại thủ công hoặc xóa khi cần. Trên bản đồ, bấm nút lưới để tắt/mở nhanh lớp thửa đất.")
         }
     }
 
@@ -373,6 +374,7 @@ struct OfflineDataView: View {
         polygonSync.cancel()
         tilePack.deletePack()
         store.deleteAllOfflineData()
+        CadastralTileOverlay.invalidateAllCaches()
         refreshTick += 1
     }
 

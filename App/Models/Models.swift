@@ -199,6 +199,49 @@ struct LotData: Decodable, Identifiable {
     }
 }
 
+extension LotData {
+    /// Lenient decode: find-at-point / list payloads may serialize `id` and
+    /// the province/commune codes as strings, and `province`/`commune` as
+    /// objects. A strict Int id used to fail the whole envelope decode
+    /// ("Không đọc được dữ liệu từ máy chủ") on an otherwise fine response.
+    /// In an extension so the memberwise initializer stays available.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let flexibleId = try c.decodeIfPresent(FlexibleInt.self, forKey: .id)
+        tt = try c.decodeIfPresent(FlexibleInt.self, forKey: .tt)
+        id = flexibleId?.value ?? tt?.value ?? 0
+        code = Self.lenientCode(c, .code)
+        landType = Self.lenientCode(c, .landType)
+        area = try c.decodeIfPresent(FlexibleDouble.self, forKey: .area)
+        provinceCode = Self.lenientCode(c, .provinceCode)
+        communeCode = Self.lenientCode(c, .communeCode)
+        province = (try? c.decodeIfPresent(LenientString.self, forKey: .province))??.value
+        commune = (try? c.decodeIfPresent(LenientString.self, forKey: .commune))??.value
+        lat = try c.decodeIfPresent(FlexibleDouble.self, forKey: .lat)
+        lon = try c.decodeIfPresent(FlexibleDouble.self, forKey: .lon)
+        owner = try c.decodeIfPresent(LenientString.self, forKey: .owner)
+        riskLevel = Self.lenientCode(c, .riskLevel)
+        spatialMode = Self.lenientCode(c, .spatialMode)
+        geom = try c.decodeIfPresent(String.self, forKey: .geom)
+        // A malformed embedded garden must not sink the whole lot decode.
+        if let embedded = try? c.decodeIfPresent(Garden.self, forKey: .garden) {
+            garden = embedded
+        } else {
+            garden = nil
+        }
+    }
+
+    /// String field that may arrive as a JSON number (codes like 24853).
+    private static func lenientCode(
+        _ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys
+    ) -> String? {
+        if let s = try? c.decodeIfPresent(String.self, forKey: key) { return s }
+        if let n = try? c.decodeIfPresent(FlexibleInt.self, forKey: key),
+           let value = n?.value { return String(value) }
+        return nil
+    }
+}
+
 struct SurveyTask: Decodable {
     var id: Int
     var code: String?

@@ -7,7 +7,10 @@ import CoreLocation
 /// instead of the slow WMS raster tiles.
 ///
 /// Verified 20/12/2026: commune 24853 → 4,824 features, ~5.3 MB, ~4 s.
-/// Read-only GET, no auth (public GeoServer), runs only on user tap.
+/// Read-only GET, no auth (public GeoServer). Runs automatically in the
+/// background when the lot map opens and the commune's layer is missing
+/// or stale (>30 days) — the layer is part of the map base, no manual
+/// download step. Manual re-sync/delete stays in OfflineDataView.
 /// The commune's polygons are swapped in one SQLite transaction at the
 /// end, so a failed/cancelled sync keeps the previous layer untouched.
 @MainActor
@@ -29,6 +32,9 @@ final class PolygonSync: ObservableObject {
     private var task: Task<Void, Never>?
     private var downloadTask: URLSessionDataTask?
     private let store = OfflineStore.shared
+    /// Last automatic attempt per commune, so a failing auto-sync (no
+    /// signal in the field) is not retried on every map open.
+    private var lastAutoAttempt: [String: Date] = [:]
 
     private init() {}
 
@@ -62,6 +68,8 @@ final class PolygonSync: ObservableObject {
                                           communeName: communeName,
                                           records: records)
                 }.value
+                // Boundaries changed: rendered cadastral tiles are stale.
+                CadastralTileOverlay.invalidateCache(communeCode: communeCode)
                 self.phase = .done
             } catch is CancellationError {
                 self.phase = .idle
@@ -72,6 +80,28 @@ final class PolygonSync: ObservableObject {
             }
             self.downloadTask = nil
         }
+    }
+
+    /// Background auto-sync for the map: download the commune's lot layer
+    /// when it is missing on device or older than 30 days. No-op while a
+    /// sync is already running, and throttled after a failed attempt.
+    /// ASSUMPTION: 30-day staleness is acceptable for cadastral boundaries;
+    /// the surveyor can force a refresh in OfflineDataView any time.
+    func autoSyncIfNeeded(communeCode: String, communeName: String?) {
+        guard !isSyncing, !communeCode.isEmpty else { return }
+        let hasCurrent = store.meta(OfflineStore.MetaKey.polygonsCommune) == communeCode
+            && store.polygonCount(communeCode: communeCode) > 0
+        if hasCurrent,
+           let syncedAt = store.metaDate(OfflineStore.MetaKey.polygonsSyncedAt),
+           Date().timeIntervalSince(syncedAt) < 30 * 24 * 3600 {
+            return
+        }
+        if let last = lastAutoAttempt[communeCode],
+           Date().timeIntervalSince(last) < 600 {
+            return
+        }
+        lastAutoAttempt[communeCode] = Date()
+        sync(communeCode: communeCode, communeName: communeName)
     }
 
     func cancel() {

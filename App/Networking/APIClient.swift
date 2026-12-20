@@ -40,8 +40,10 @@ final class APIClient {
                 return "Máy chủ trả lỗi HTTP \(status)."
             case .sessionExpired:
                 return "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại."
-            case .decoding:
-                return "Không đọc được dữ liệu từ máy chủ."
+            case .decoding(let detail):
+                // Keep the underlying detail so a screenshot is diagnosable.
+                let short = detail.count > 160 ? String(detail.prefix(160)) + "…" : detail
+                return "Không đọc được dữ liệu từ máy chủ. (\(short))"
             case .network(let error):
                 return "Lỗi kết nối: \(error.localizedDescription)"
             }
@@ -168,6 +170,21 @@ final class APIClient {
     /// Some endpoints (provinces/list) return a bare JSON array instead.
     func get<T: Decodable>(_ path: String, query: [String: String] = [:]) async throws -> T {
         let data = try await requestData(method: "GET", path: path, query: query, jsonBody: nil)
+        return try decodeEnvelopeOrBare(data)
+    }
+
+    /// GET an endpoint whose `data` may legitimately be null/empty
+    /// (e.g. find-at-point outside every lot): returns nil instead of
+    /// throwing a decoding error.
+    func getOptional<T: Decodable>(_ path: String,
+                                   query: [String: String] = [:]) async throws -> T? {
+        let data = try await requestData(method: "GET", path: path, query: query, jsonBody: nil)
+        if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let payload = root["data"] {
+            if payload is NSNull { return nil }
+            if let array = payload as? [Any], array.isEmpty { return nil }
+            if let dict = payload as? [String: Any], dict.isEmpty { return nil }
+        }
         return try decodeEnvelopeOrBare(data)
     }
 
