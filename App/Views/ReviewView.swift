@@ -1,0 +1,197 @@
+import SwiftUI
+
+/// Review tab: own lots by status (default "Chờ duyệt"), read-only detail.
+///
+/// NOTE: approve/reject endpoints were not captured from the web system
+/// (/admin/survey-review was not in the HAR), and approval is likely an
+/// approver-role function. This tab therefore lists lots via
+/// GET /api/task/detail/list and opens them read-only. Add approve/reject
+/// actions here once those endpoints are captured.
+struct ReviewView: View {
+    @State private var provinces: [Province] = []
+    @State private var selectedProvince: Province?
+    @State private var selectedCommune: Commune?
+    @State private var statusFilter: SurveyStatus = .pendingApproval
+    @State private var lots: [TaskDetail] = []
+    @State private var page = 1
+    @State private var lastPage = 1
+    @State private var total = 0
+    @State private var isLoading = false
+    @State private var isLoadingMore = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                filterBar
+                if let errorMessage {
+                    ErrorBanner(message: errorMessage).padding(.horizontal)
+                }
+                lotList
+            }
+            .navigationTitle("Duyệt kết quả")
+            .task { await loadProvinces() }
+        }
+    }
+
+    private var filterBar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Picker("Tỉnh", selection: $selectedProvince) {
+                    Text("Chọn tỉnh").tag(Province?.none)
+                    ForEach(provinces) { province in
+                        Text(province.name).tag(Province?.some(province))
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onChange(of: selectedProvince) { _, _ in
+                    selectedCommune = nil
+                    Task { await reload() }
+                }
+
+                Picker("Xã", selection: $selectedCommune) {
+                    Text("Tất cả xã").tag(Commune?.none)
+                    ForEach(selectedProvince?.communes ?? []) { commune in
+                        Text(commune.name).tag(Commune?.some(commune))
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onChange(of: selectedCommune) { _, _ in
+                    Task { await reload() }
+                }
+            }
+
+            Picker("Trạng thái", selection: $statusFilter) {
+                ForEach(SurveyStatus.allCases) { status in
+                    Text(status.label).tag(status)
+                }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: statusFilter) { _, _ in
+                Task { await reload() }
+            }
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 8)
+        .background(Color(.secondarySystemBackground))
+    }
+
+    private var lotList: some View {
+        List {
+            if isLoading && lots.isEmpty {
+                LoadingRow(text: "Đang tải danh sách…")
+            } else if lots.isEmpty {
+                ContentUnavailableView(
+                    "Không có lô nào",
+                    systemImage: "checkmark.seal",
+                    description: Text("Không có lô ở trạng thái \"\(statusFilter.label)\" trong phạm vi đã chọn.")
+                )
+            } else {
+                Section {
+                    ForEach(lots) { item in
+                        NavigationLink {
+                            LotDetailView(item: item, readOnly: true)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                LotRow(item: item)
+                                if let submitted = item.submittedAt {
+                                    Text("Gửi duyệt: \(Fmt.dateTime(submitted))")
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if let reason = item.rejectionReason, !reason.isEmpty {
+                                    Text("Lý do từ chối: \(reason)")
+                                        .font(.footnote)
+                                        .foregroundStyle(.red)
+                                }
+                            }
+                        }
+                    }
+                    if page < lastPage {
+                        Button {
+                            Task { await loadMore() }
+                        } label: {
+                            if isLoadingMore {
+                                LoadingRow(text: "Đang tải thêm…")
+                            } else {
+                                Text("Tải thêm (còn \(total - lots.count) lô)")
+                                    .frame(maxWidth: .infinity)
+                            }
+                        }
+                        .disabled(isLoadingMore)
+                    }
+                } header: {
+                    Text("Tổng \(total) lô — \(statusFilter.label)")
+                }
+            }
+        }
+        .listStyle(.plain)
+        .refreshable { await reload() }
+    }
+
+    private func loadProvinces() async {
+        do {
+            let result: [Province] = try await APIClient.shared.get(
+                "/api/provinces/list", query: ["survey_access": "1"]
+            )
+            provinces = result
+            if selectedProvince == nil {
+                selectedProvince = result.first
+                await reload()
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func query(page: Int) -> [String: String] {
+        // ASSUMPTION: without commune_c the endpoint returns the surveyor's
+        // lots across the province; if the backend requires a commune,
+        // picking one in the filter above still works.
+        var q: [String: String] = [
+            "paginate": "1",
+            "per_page": "20",
+            "page": "\(page)",
+            "status": statusFilter.rawValue,
+        ]
+        if let province = selectedProvince { q["province_c"] = province.code }
+        if let commune = selectedCommune { q["commune_c"] = commune.code }
+        return q
+    }
+
+    private func reload() async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            let result: Paginator<TaskDetail> = try await APIClient.shared.getPage(
+                "/api/task/detail/list", query: query(page: 1)
+            )
+            lots = result.data
+            page = result.currentPage
+            lastPage = result.lastPage
+            total = result.total
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func loadMore() async {
+        guard page < lastPage, !isLoadingMore else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+        do {
+            let result: Paginator<TaskDetail> = try await APIClient.shared.getPage(
+                "/api/task/detail/list", query: query(page: page + 1)
+            )
+            lots.append(contentsOf: result.data)
+            page = result.currentPage
+            lastPage = result.lastPage
+            total = result.total
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}

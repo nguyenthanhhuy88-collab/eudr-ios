@@ -1,0 +1,320 @@
+import Foundation
+
+/// Client for https://eudr.lamdong.gov.vn (Laravel session-cookie API).
+/// See API.md at the repo root for the endpoint map this implements.
+final class APIClient {
+    static let shared = APIClient()
+
+    let baseURL = URL(string: "https://eudr.lamdong.gov.vn")!
+    private let session: URLSession
+    private(set) var csrfToken: String?
+
+    /// Called when the session is irrecoverably expired (no stored credentials
+    /// or silent re-login failed). SessionStore hooks this to show Login.
+    var onSessionExpired: (() -> Void)?
+
+    private init() {
+        let config = URLSessionConfiguration.default
+        config.httpCookieStorage = .shared
+        config.httpCookieAcceptPolicy = .always
+        config.timeoutIntervalForRequest = 30
+        session = URLSession(configuration: config)
+    }
+
+    // MARK: - Errors
+
+    enum APIError: LocalizedError {
+        case server(message: String, fieldErrors: [String: [String]])
+        case http(status: Int)
+        case sessionExpired
+        case decoding(String)
+        case network(Error)
+
+        var errorDescription: String? {
+            switch self {
+            case .server(let message, let fieldErrors):
+                let fields = fieldErrors.values.flatMap { $0 }
+                if fields.isEmpty { return message }
+                return ([message] + fields).filter { !$0.isEmpty }.joined(separator: "\n")
+            case .http(let status):
+                return "Máy chủ trả lỗi HTTP \(status)."
+            case .sessionExpired:
+                return "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại."
+            case .decoding:
+                return "Không đọc được dữ liệu từ máy chủ."
+            case .network(let error):
+                return "Lỗi kết nối: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - Login / logout
+
+    /// Mapped login flow: GET /sign-in for CSRF + cookie, then POST /login
+    /// as multipart FormData {_token, email, password, remember}.
+    /// Success responses observed: body `true`, a JSON redirect-URL string,
+    /// or an HTTP redirect into /admin. Errors: JSON {message}.
+    func login(email: String, password: String) async throws {
+        let signInHTML = try await fetchHTML(path: "/sign-in")
+        guard let token = Self.parseCSRFToken(fromHTML: signInHTML) else {
+            throw APIError.server(message: "Không lấy được mã CSRF từ trang đăng nhập.", fieldErrors: [:])
+        }
+        csrfToken = token
+
+        // NOTE: if the sign-in page ever gains a #rsa_public_key element, the web
+        // client RSA-encrypts the password (JSEncrypt, PKCS#1 v1.5). It was absent
+        // when mapped (2026-12-20), so the password is sent as-is over HTTPS.
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var body = Data()
+        func field(_ name: String, _ value: String) {
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+            body.append(Data("\(value)\r\n".utf8))
+        }
+        field("_token", token)
+        field("email", email)
+        field("password", password)
+        field("remember", "1")
+        body.append(Data("--\(boundary)--\r\n".utf8))
+
+        var request = URLRequest(url: baseURL.appendingPathComponent("login"))
+        request.httpMethod = "POST"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
+        request.httpBody = body
+
+        let (data, response) = try await perform(request)
+        let http = response as? HTTPURLResponse
+        let finalPath = http?.url?.path ?? ""
+        let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        // Redirected into the admin area → logged in.
+        if finalPath.hasPrefix("/admin") {
+            try await refreshCSRFToken()
+            return
+        }
+        // Body `true` or a JSON string (redirect URL) → logged in.
+        if text == "true" {
+            try await refreshCSRFToken()
+            return
+        }
+        if let jsonString = try? JSONDecoder().decode(String.self, from: data), !jsonString.isEmpty {
+            try await refreshCSRFToken()
+            return
+        }
+        // JSON error envelope.
+        if let message = Self.serverMessage(from: data) {
+            throw APIError.server(message: message, fieldErrors: Self.fieldErrors(from: data))
+        }
+        if let http, !(200..<300).contains(http.statusCode) {
+            throw APIError.http(status: http.statusCode)
+        }
+        throw APIError.server(message: "Đăng nhập không thành công. Kiểm tra lại email/mật khẩu.", fieldErrors: [:])
+    }
+
+    func logout() {
+        csrfToken = nil
+        if let cookies = HTTPCookieStorage.shared.cookies(for: baseURL) {
+            for cookie in cookies {
+                HTTPCookieStorage.shared.deleteCookie(cookie)
+            }
+        }
+        Keychain.clear()
+    }
+
+    /// Whether a session cookie for the site currently exists.
+    var hasSessionCookie: Bool {
+        HTTPCookieStorage.shared.cookies(for: baseURL)?.isEmpty == false
+    }
+
+    /// Refresh the CSRF token from an authenticated page's meta tag.
+    /// Laravel rotates the token on login, so this runs after every login
+    /// and whenever a request fails with 419.
+    func refreshCSRFToken() async throws {
+        let html = try await fetchHTML(path: "/admin/dashboard")
+        if let token = Self.parseCSRFToken(fromHTML: html) {
+            csrfToken = token
+        }
+    }
+
+    // MARK: - Generic requests
+
+    /// GET a JSON endpoint and decode `data` from the {data, message} envelope.
+    /// Some endpoints (provinces/list) return a bare JSON array instead.
+    func get<T: Decodable>(_ path: String, query: [String: String] = [:]) async throws -> T {
+        let data = try await requestData(method: "GET", path: path, query: query, jsonBody: nil)
+        return try decodeEnvelopeOrBare(data)
+    }
+
+    /// GET raw response data (e.g. GeoJSON, which has no {data} envelope).
+    func getRaw(_ path: String, query: [String: String] = [:]) async throws -> Data {
+        try await requestData(method: "GET", path: path, query: query, jsonBody: nil)
+    }
+
+    /// GET a paginated endpoint: {data: {current_page, data: [...], ...}}.
+    func getPage<T: Decodable>(_ path: String, query: [String: String]) async throws -> Paginator<T> {
+        let data = try await requestData(method: "GET", path: path, query: query, jsonBody: nil)
+        do {
+            let envelope = try JSONDecoder().decode(Envelope<Paginator<T>>.self, from: data)
+            guard let page = envelope.data else { throw APIError.decoding("missing paginator") }
+            return page
+        } catch let error as APIError {
+            throw error
+        } catch {
+            throw APIError.decoding(String(describing: error))
+        }
+    }
+
+    /// POST/PATCH/DELETE with a JSON body. PATCH and DELETE are sent as POST
+    /// with the Laravel `_method` override, matching the web http wrapper.
+    /// `_token` is injected automatically. Returns decoded `data` if present.
+    @discardableResult
+    func send<T: Decodable>(method: String, path: String, query: [String: String] = [:],
+                            body: [String: Any] = [:]) async throws -> T {
+        let data = try await requestData(method: method, path: path, query: query, jsonBody: body)
+        return try decodeEnvelopeOrBare(data)
+    }
+
+    /// Same as send(), for endpoints whose response body we don't need.
+    @discardableResult
+    func sendIgnoringData(method: String, path: String, query: [String: String] = [:],
+                          body: [String: Any] = [:]) async throws -> String? {
+        let data = try await requestData(method: method, path: path, query: query, jsonBody: body)
+        return Self.serverMessage(from: data)
+    }
+
+    // MARK: - Core plumbing
+
+    private func requestData(method: String, path: String, query: [String: String],
+                             jsonBody: [String: Any]?, allowRetry: Bool = true) async throws -> Data {
+        var components = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
+        if !query.isEmpty {
+            components.queryItems = query
+                .sorted { $0.key < $1.key }
+                .map { URLQueryItem(name: $0.key, value: $0.value) }
+        }
+        var request = URLRequest(url: components.url!)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
+
+        if method == "GET" {
+            request.httpMethod = "GET"
+        } else {
+            request.httpMethod = "POST"
+            var payload = jsonBody ?? [:]
+            if method != "POST" { payload["_method"] = method }
+            if let csrfToken { payload["_token"] = csrfToken }
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if let csrfToken { request.setValue(csrfToken, forHTTPHeaderField: "X-CSRF-TOKEN") }
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        }
+
+        let (data, response) = try await perform(request)
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.decoding("no http response")
+        }
+        let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+        let looksLikeHTML = contentType.contains("text/html")
+        let finalPath = http.url?.path ?? ""
+
+        // Session expired: bounced to the login page, or 401/419.
+        let sessionGone = http.statusCode == 401 || http.statusCode == 419
+            || finalPath == "/sign-in" || finalPath == "/login"
+            || (looksLikeHTML && method == "GET" && path.hasPrefix("/api"))
+        if sessionGone {
+            if allowRetry, try await silentRelogin() {
+                return try await requestData(method: method, path: path, query: query,
+                                             jsonBody: jsonBody, allowRetry: false)
+            }
+            onSessionExpired?()
+            throw APIError.sessionExpired
+        }
+
+        if !(200..<300).contains(http.statusCode) {
+            if let message = Self.serverMessage(from: data) {
+                throw APIError.server(message: message, fieldErrors: Self.fieldErrors(from: data))
+            }
+            throw APIError.http(status: http.statusCode)
+        }
+        return data
+    }
+
+    private func silentRelogin() async throws -> Bool {
+        guard let creds = Keychain.load() else { return false }
+        do {
+            try await login(email: creds.email, password: creds.password)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func fetchHTML(path: String) async throws -> String {
+        var request = URLRequest(url: baseURL.appendingPathComponent(path))
+        request.setValue("text/html", forHTTPHeaderField: "Accept")
+        let (data, _) = try await perform(request)
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    private func perform(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        do {
+            return try await session.data(for: request)
+        } catch {
+            throw APIError.network(error)
+        }
+    }
+
+    private func decodeEnvelopeOrBare<T: Decodable>(_ data: Data) throws -> T {
+        let decoder = JSONDecoder()
+        if let envelope = try? decoder.decode(Envelope<T>.self, from: data), let value = envelope.data {
+            return value
+        }
+        do {
+            return try decoder.decode(T.self, from: data)
+        } catch {
+            if let message = Self.serverMessage(from: data) {
+                throw APIError.server(message: message, fieldErrors: Self.fieldErrors(from: data))
+            }
+            throw APIError.decoding(String(describing: error))
+        }
+    }
+
+    // MARK: - Parsing helpers
+
+    static func parseCSRFToken(fromHTML html: String) -> String? {
+        // <meta name="csrf_token" content="..."> or <meta name="csrf-token" ...>,
+        // attribute order varies; also hidden <input name="_token" value="...">.
+        let patterns = [
+            #"<meta[^>]*name=["']csrf[_-]token["'][^>]*content=["']([^"']+)["']"#,
+            #"<meta[^>]*content=["']([^"']+)["'][^>]*name=["']csrf[_-]token["']"#,
+            #"<input[^>]*name=["']_token["'][^>]*value=["']([^"']+)["']"#,
+            #"<input[^>]*value=["']([^"']+)["'][^>]*name=["']_token["']"#,
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+               let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+               match.numberOfRanges > 1,
+               let range = Range(match.range(at: 1), in: html) {
+                return String(html[range])
+            }
+        }
+        return nil
+    }
+
+    static func serverMessage(from data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return obj["message"] as? String
+    }
+
+    static func fieldErrors(from data: Data) -> [String: [String]] {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let errors = obj["errors"] as? [String: Any] else { return [:] }
+        var result: [String: [String]] = [:]
+        for (key, value) in errors {
+            if let list = value as? [String] { result[key] = list }
+            else if let single = value as? String { result[key] = [single] }
+        }
+        return result
+    }
+}
