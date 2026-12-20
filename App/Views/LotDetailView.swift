@@ -78,6 +78,7 @@ struct LotDetailView: View {
                 regionKey: lotCode,
                 initialCenter: initialCenter,
                 centerOnUserSignal: centerOnUserSignal,
+                userCoordinate: location.coordinate,
                 zoomInSignal: zoomInSignal,
                 zoomOutSignal: zoomOutSignal,
                 onTapIdentify: { coord in Task { await identify(at: coord) } },
@@ -108,6 +109,8 @@ struct LotDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
         .task { await load() }
+        .onAppear { location.start() }
+        .onDisappear { location.stop() }
         .onChange(of: verticesKey) { _, _ in
             // vertices themselves aren't Equatable; track via key + snapshot.
             if suppressUndoPush {

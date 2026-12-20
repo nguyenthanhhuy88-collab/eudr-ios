@@ -56,6 +56,8 @@ struct LotMapView: UIViewRepresentable {
     var initialCenter: CLLocationCoordinate2D?
     /// Increment to recenter on the user's location.
     var centerOnUserSignal: Int = 0
+    /// Latest GPS coordinate from LocationProvider (continuous updates).
+    var userCoordinate: CLLocationCoordinate2D? = nil
     var zoomInSignal: Int = 0
     var zoomOutSignal: Int = 0
     var onTapIdentify: ((CLLocationCoordinate2D) -> Void)?
@@ -127,6 +129,7 @@ struct LotMapView: UIViewRepresentable {
         private var lastFollowUser: Bool?
         private var lastRegionKey: String?
         private var lastCenterSignal = 0
+        var pendingCenterOnUser = false
         private var lastZoomInSignal = 0
         private var lastZoomOutSignal = 0
         private var isDraggingVertex = false
@@ -226,8 +229,15 @@ struct LotMapView: UIViewRepresentable {
 
             if view.centerOnUserSignal != lastCenterSignal {
                 lastCenterSignal = view.centerOnUserSignal
-                if let loc = map.userLocation.location {
-                    map.setRegion(MKCoordinateRegion(center: loc.coordinate,
+                pendingCenterOnUser = true
+            }
+            if pendingCenterOnUser {
+                // Prefer the provider coordinate; fall back to MapKit's.
+                // If neither is ready yet, stay pending and center as soon
+                // as the first GPS fix arrives (updateUIView re-runs then).
+                if let coord = view.userCoordinate ?? map.userLocation.location?.coordinate {
+                    pendingCenterOnUser = false
+                    map.setRegion(MKCoordinateRegion(center: coord,
                                                      latitudinalMeters: 500,
                                                      longitudinalMeters: 500),
                                   animated: true)

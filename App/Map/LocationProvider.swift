@@ -1,34 +1,58 @@
 import Foundation
 import CoreLocation
 
-/// Thin CLLocationManager wrapper for "lấy vị trí hiện tại làm tâm vườn".
+/// CLLocationManager wrapper: continuous updates while a map screen is open,
+/// so "vị trí hiện tại" is ready the moment the user taps, instead of a
+/// one-shot request that races the UI. Authorization is requested proactively
+/// on start() — showsUserLocation alone never prompts.
 final class LocationProvider: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var coordinate: CLLocationCoordinate2D?
+    @Published var horizontalAccuracy: Double?
     @Published var authorizationDenied = false
 
     private let manager = CLLocationManager()
+    private var wantsUpdates = false
 
     override init() {
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyBest
+        manager.distanceFilter = 2
+        if let last = manager.location {
+            coordinate = last.coordinate
+            horizontalAccuracy = last.horizontalAccuracy
+        }
     }
 
-    func requestLocation() {
+    /// Begin location updates, requesting permission if needed.
+    func start() {
+        wantsUpdates = true
         switch manager.authorizationStatus {
         case .notDetermined:
             manager.requestWhenInUseAuthorization()
         case .denied, .restricted:
             authorizationDenied = true
         default:
-            manager.requestLocation()
+            authorizationDenied = false
+            manager.startUpdatingLocation()
         }
+    }
+
+    func stop() {
+        wantsUpdates = false
+        manager.stopUpdatingLocation()
+    }
+
+    /// Back-compat entry point used by buttons: ensure updates are running.
+    func requestLocation() {
+        start()
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         switch manager.authorizationStatus {
         case .authorizedWhenInUse, .authorizedAlways:
-            manager.requestLocation()
+            authorizationDenied = false
+            if wantsUpdates { manager.startUpdatingLocation() }
         case .denied, .restricted:
             authorizationDenied = true
         default:
@@ -37,10 +61,16 @@ final class LocationProvider: NSObject, ObservableObject, CLLocationManagerDeleg
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        coordinate = locations.last?.coordinate
+        guard let last = locations.last, last.horizontalAccuracy >= 0 else { return }
+        coordinate = last.coordinate
+        horizontalAccuracy = last.horizontalAccuracy
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        // Keep last known coordinate; UI surfaces denial separately.
+        // Transient GPS errors are common indoors; keep last known coordinate
+        // and let continuous updates recover. Denial is surfaced separately.
+        if (error as? CLError)?.code == .denied {
+            authorizationDenied = true
+        }
     }
 }
