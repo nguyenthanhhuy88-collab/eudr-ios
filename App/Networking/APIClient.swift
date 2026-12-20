@@ -64,6 +64,9 @@ final class APIClient {
         // NOTE: if the sign-in page ever gains a #rsa_public_key element, the web
         // client RSA-encrypts the password (JSEncrypt, PKCS#1 v1.5). It was absent
         // when mapped (2026-12-20), so the password is sent as-is over HTTPS.
+        // Mirror the web client exactly (fetch.js http.post with FormData):
+        // _token field appended (form already carries one, so it appears
+        // twice), X-CSRF-Token header, remember checkbox value "on".
         let boundary = "Boundary-\(UUID().uuidString)"
         var body = Data()
         func field(_ name: String, _ value: String) {
@@ -74,7 +77,8 @@ final class APIClient {
         field("_token", token)
         field("email", email)
         field("password", password)
-        field("remember", "1")
+        field("remember", "on")
+        field("_token", token)
         body.append(Data("--\(boundary)--\r\n".utf8))
 
         var request = URLRequest(url: baseURL.appendingPathComponent("login"))
@@ -82,35 +86,49 @@ final class APIClient {
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
+        request.setValue(token, forHTTPHeaderField: "X-CSRF-Token")
         request.httpBody = body
 
         let (data, response) = try await perform(request)
         let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
         let finalPath = http?.url?.path ?? ""
         let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
-        // Redirected into the admin area → logged in.
-        if finalPath.hasPrefix("/admin") {
+        // Hard failure with a server message (422 validation, 419 CSRF, ...).
+        if status >= 400, let message = Self.serverMessage(from: data) {
+            throw APIError.server(message: message, fieldErrors: Self.fieldErrors(from: data))
+        }
+
+        // The success body shape varies (true / redirect string / JSON object /
+        // redirect into /admin), so verify the session directly instead of
+        // trusting the body: a logged-in session can open the dashboard.
+        if await verifySession() {
             try await refreshCSRFToken()
             return
         }
-        // Body `true` or a JSON string (redirect URL) → logged in.
-        if text == "true" {
-            try await refreshCSRFToken()
-            return
-        }
-        if let jsonString = try? JSONDecoder().decode(String.self, from: data), !jsonString.isEmpty {
-            try await refreshCSRFToken()
-            return
-        }
-        // JSON error envelope.
+
         if let message = Self.serverMessage(from: data) {
             throw APIError.server(message: message, fieldErrors: Self.fieldErrors(from: data))
         }
-        if let http, !(200..<300).contains(http.statusCode) {
-            throw APIError.http(status: http.statusCode)
-        }
-        throw APIError.server(message: "Đăng nhập không thành công. Kiểm tra lại email/mật khẩu.", fieldErrors: [:])
+        // Debug detail so a failure screenshot shows what the server said.
+        let snippet = String(text.prefix(160))
+        throw APIError.server(
+            message: "Đăng nhập không thành công. Kiểm tra lại email/mật khẩu.\n(HTTP \(status), \(finalPath): \(snippet))",
+            fieldErrors: [:]
+        )
+    }
+
+    /// True when the current cookies open an authenticated page.
+    private func verifySession() async -> Bool {
+        var request = URLRequest(url: baseURL.appendingPathComponent("admin/dashboard"))
+        request.setValue("text/html", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await perform(request),
+              let http = response as? HTTPURLResponse else { return false }
+        let path = http.url?.path ?? ""
+        guard path.hasPrefix("/admin") else { return false }
+        let html = String(data: data, encoding: .utf8) ?? ""
+        return !html.contains("name=\"password\"")
     }
 
     func logout() {
