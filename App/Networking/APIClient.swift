@@ -46,6 +46,12 @@ final class APIClient {
                 return "Lỗi kết nối: \(error.localizedDescription)"
             }
         }
+
+        /// Server rate limit — bulk sync backs off and retries the same page.
+        var isRateLimited: Bool {
+            if case .http(429) = self { return true }
+            return false
+        }
     }
 
     // MARK: - Login / logout
@@ -184,6 +190,35 @@ final class APIClient {
         }
     }
 
+    /// One page of a paginated endpoint as raw per-item JSON (offline sync
+    /// stores the raw item next to denormalized columns).
+    struct RawPage {
+        var items: [Data]
+        var currentPage: Int
+        var lastPage: Int
+        var total: Int
+    }
+
+    func getRawPage(_ path: String, query: [String: String]) async throws -> RawPage {
+        let data = try await requestData(method: "GET", path: path, query: query, jsonBody: nil)
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let paginator = root["data"] as? [String: Any],
+              let items = paginator["data"] as? [[String: Any]] else {
+            throw APIError.decoding("unexpected paginator shape")
+        }
+        func intValue(_ key: String, fallback: Int) -> Int {
+            if let n = paginator[key] as? NSNumber { return n.intValue }
+            if let s = paginator[key] as? String, let n = Int(s) { return n }
+            return fallback
+        }
+        return RawPage(
+            items: items.map { (try? JSONSerialization.data(withJSONObject: $0)) ?? Data() },
+            currentPage: intValue("current_page", fallback: 1),
+            lastPage: intValue("last_page", fallback: 1),
+            total: intValue("total", fallback: items.count)
+        )
+    }
+
     /// POST/PATCH/DELETE with a JSON body. PATCH and DELETE are sent as POST
     /// with the Laravel `_method` override, matching the web http wrapper.
     /// `_token` is injected automatically. Returns decoded `data` if present.
@@ -250,6 +285,9 @@ final class APIClient {
         }
 
         if !(200..<300).contains(http.statusCode) {
+            // Keep 429 as a status (not a server message) so bulk sync can
+            // detect rate limiting and back off.
+            if http.statusCode == 429 { throw APIError.http(status: 429) }
             if let message = Self.serverMessage(from: data) {
                 throw APIError.server(message: message, fieldErrors: Self.fieldErrors(from: data))
             }

@@ -25,6 +25,8 @@ struct LotDetailView: View {
     @State private var mode: MapMode = .view
     @State private var mapType: MKMapType = .satellite
     @State private var showWMS = true
+    /// Default to the offline Esri base when a tile pack has been downloaded.
+    @State private var useOfflineBase = TilePackManager.hasDownloadedPack
     @State private var showBoundary = true
     @State private var followUser = false
     @State private var centerOnUserSignal = 0
@@ -71,6 +73,7 @@ struct LotDetailView: View {
                 mode: readOnly ? .identify : mode,
                 mapType: mapType,
                 showWMS: showWMS,
+                useOfflineBase: useOfflineBase,
                 followUser: followUser,
                 regionKey: lotCode,
                 initialCenter: initialCenter,
@@ -236,6 +239,9 @@ struct LotDetailView: View {
                     Label("Vệ tinh", systemImage: "globe.asia.australia.fill").tag(MKMapType.satellite)
                     Label("Vệ tinh + nhãn", systemImage: "map.fill").tag(MKMapType.hybrid)
                     Label("Bản đồ thường", systemImage: "map").tag(MKMapType.standard)
+                }
+                Toggle(isOn: $useOfflineBase) {
+                    Label("Bản đồ offline (Esri)", systemImage: "internaldrive.fill")
                 }
                 Toggle(isOn: $showWMS) {
                     Label("Lớp địa chính", systemImage: "square.grid.3x3.fill")

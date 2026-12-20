@@ -45,6 +45,35 @@ API contract: see [API.md](API.md) (mapped from the web system 2026-12-20).
   read-only detail. Approve/reject endpoints were not captured from the web
   (likely approver role) — see note in `ReviewView.swift`.
 - **Nông dân** — searchable paginated list, detail, add farmer.
+- **Dữ liệu offline** (tab Tài khoản → Dữ liệu offline) — on-device SQLite
+  database (system SQLite3, no packages) for fast field use:
+  - **Thửa đất**: manual sync downloads every lot of the selected commune
+    (`task/detail/list`, 100/page, 600ms throttle, HTTP 429 → wait 5s and
+    retry the same page). The commune's lots are swapped into SQLite in one
+    transaction, so a failed sync keeps the previous data. The Khảo sát list
+    then reads from the device instantly — search (diacritic-insensitive)
+    and status filter run locally, no signal needed; tapping a lot opens
+    the same detail flow. Without synced data the list pages online as before.
+  - **Nông hộ**: the server has no commune filter for `farmer/list`
+    (verified), so sync scans the whole ~49,918-record list (~500 pages,
+    same throttle/backoff) and keeps only the selected commune. It writes
+    page by page and persists the next page, so cancel/429/app-kill resumes
+    where it stopped. Best run once on Wi-Fi. The Nông dân tab then lists
+    the commune's farmers from the device (name/phone/CCCD search) with a
+    toggle back to the online system-wide list.
+  - **Bản đồ vệ tinh offline**: Esri World Imagery tile pack, zoom 13–17,
+    radius 3/5/10/15 km around the commune center (or current GPS), with
+    size estimate (~25 KB/tile), progress, cancel/resume (existing tiles
+    are skipped) and delete. Tiles live in
+    `Application Support/OfflineTiles/{z}/{x}/{y}.jpg`. The lot map uses
+    this base by default once a pack exists (toggle "Bản đồ offline (Esri)"
+    in the layers menu); missing tiles fall back to online Esri, and the
+    WMS cadastral overlay stays on top. Esri imagery date may differ from
+    the web's Google base.
+  - Sync is read-only (GETs only) and only runs when the user taps sync —
+    never automatically. Storage usage and delete-all live in the same
+    screen. Province/commune list + last selection are cached too, so the
+    Khảo sát screen opens instantly offline.
 
 ## Build
 

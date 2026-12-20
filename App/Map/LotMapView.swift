@@ -47,6 +47,9 @@ struct LotMapView: UIViewRepresentable {
     var mode: MapMode = .view
     var mapType: MKMapType = .satellite
     var showWMS: Bool = true
+    /// Esri satellite base served from the offline tile pack when present
+    /// (online Esri fallback per missing tile). Replaces MapKit base.
+    var useOfflineBase: Bool = false
     var followUser: Bool = false
     /// Changing this refits the map region (e.g. when switching lots).
     var regionKey: String = ""
@@ -103,6 +106,7 @@ struct LotMapView: UIViewRepresentable {
         weak var mapView: MKMapView?
 
         private var wmsOverlay: WMSTileOverlay?
+        private var offlineOverlay: OfflineTileOverlay?
         private var boundaryOverlays: [MKPolygon] = []
         private var referenceOverlays: [MKPolygon] = []
         private var editableOverlay: MKPolygon?
@@ -119,6 +123,7 @@ struct LotMapView: UIViewRepresentable {
         private var lastMode: MapMode?
         private var lastMapType: MKMapType?
         private var lastShowWMS: Bool?
+        private var lastUseOfflineBase: Bool?
         private var lastFollowUser: Bool?
         private var lastRegionKey: String?
         private var lastCenterSignal = 0
@@ -141,12 +146,25 @@ struct LotMapView: UIViewRepresentable {
                 map.mapType = view.mapType
             }
 
+            if lastUseOfflineBase != view.useOfflineBase {
+                lastUseOfflineBase = view.useOfflineBase
+                if view.useOfflineBase {
+                    let overlay = OfflineTileOverlay()
+                    offlineOverlay = overlay
+                    map.insertOverlay(overlay, at: 0)
+                } else if let overlay = offlineOverlay {
+                    map.removeOverlay(overlay)
+                    offlineOverlay = nil
+                }
+            }
+
             if lastShowWMS != view.showWMS {
                 lastShowWMS = view.showWMS
                 if view.showWMS {
                     let overlay = WMSTileOverlay()
                     wmsOverlay = overlay
-                    map.insertOverlay(overlay, at: 0)
+                    // Cadastral layer always above the (offline) base.
+                    map.insertOverlay(overlay, at: offlineOverlay != nil ? 1 : 0)
                 } else if let overlay = wmsOverlay {
                     map.removeOverlay(overlay)
                     wmsOverlay = nil

@@ -33,6 +33,15 @@ struct RootTabView: View {
                     }
                 }
                 Section {
+                    NavigationLink {
+                        OfflineDataView()
+                    } label: {
+                        Label("Dữ liệu offline", systemImage: "internaldrive.fill")
+                    }
+                } footer: {
+                    Text("Đồng bộ thửa đất, nông hộ và bản đồ vệ tinh về máy để mở nhanh và dùng được khi mất sóng.")
+                }
+                Section {
                     Button(role: .destructive) {
                         showLogoutConfirm = true
                     } label: {

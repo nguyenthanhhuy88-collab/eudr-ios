@@ -90,3 +90,14 @@ GET /admin/survey/garden-points?commune_c&east&north&south&west&zoom -> 403 for 
   Export: GET /admin/survey-review/export-pending
 - /admin/farmer/index page actions (farmer update/delete/detail)
 - Profile update endpoint
+
+## Bổ sung 20/12/2026 — từ nhật ký đồng nghiệp (app Android vn.alang.eudr, đã verify máy thật)
+- Login verify: POST /login multipart + X-CSRF-Token + X-Requested-With; thành công JSON `true` hoặc chuỗi URL; kiểm chứng bằng mở dashboard (app iOS v1.0.2 đã làm vậy).
+- GET /admin/rsa-key: khóa RSA công khai + key_id. GET /admin/session-heartbeat: trạng thái phiên.
+- Duyệt kết quả dùng chính /api/task/detail/list với is_survey_review=true, review_tab=pending|draft|history; lọc thêm group_id, surveyor_search, status. Xuất Excel: GET /admin/survey-review/export.
+- task/detail/list thiếu paginate đúng kiểu -> HTTP 422 (app đã gửi paginate=1).
+- farmer/list: KHÔNG có bộ lọc theo xã (đã thử province_c/commune_c, *_id, *_code, filter[commune_c], search tên/mã xã đều không thu hẹp 49.918). Tải 100/trang liên tục bị 429 ở ~5.700 bản ghi; giãn 600ms/trang.
+- Dashboard web lọc surveyor_id, start_date, end_date; số liệu render sẵn trong HTML.
+- Wizard bước 2 giàu hơn form app hiện tại: ảnh CCCD, giới tính, ngày sinh, nghề nghiệp, lý do/ngày thay đổi sở hữu, bảng diện tích đất 10 mục (ha), bảng lịch sử thay đổi. Bước 3-4 khóa tuần tự trên web.
+- Tham chiếu Đam Rông 4: 8 thôn Đạ Kao, Đạ Long, Đạ Nhinh, Đạ Tông, Đưng K'Nớ, Lán Tranh, Mê Ka, Suối Nóng.
+- App đồng nghiệp cố ý KHÔNG gọi endpoint ghi; nộp chính thức qua wizard web. Có gói bản đồ vệ tinh offline (Esri, zoom 13-17), nháp SQLite, nhập/xuất GeoJSON/KML, VN-2000 TM-3 107-45.

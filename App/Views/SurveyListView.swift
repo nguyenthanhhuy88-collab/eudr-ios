@@ -29,13 +29,20 @@ struct LotRow: View {
     }
 }
 
+/// Lot list: when the selected commune has been synced, lots come from the
+/// on-device database instantly (search/status filter locally, works with
+/// no signal). Without local data it falls back to the online paged list.
+/// Sync is manual via the "Đồng bộ" button — never automatic.
 struct SurveyListView: View {
+    @ObservedObject private var sync = SyncEngine.shared
+
     @State private var provinces: [Province] = []
     @State private var selectedProvince: Province?
     @State private var selectedCommune: Commune?
     @State private var statusFilter: SurveyStatus?
     @State private var searchText = ""
 
+    // Online paging state
     @State private var lots: [TaskDetail] = []
     @State private var page = 1
     @State private var lastPage = 1
@@ -44,10 +51,38 @@ struct SurveyListView: View {
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
 
+    // Offline state
+    @State private var localLots: [TaskDetail] = []
+    @State private var localCommuneCode: String?
+    @State private var localSyncedAt: Date?
+
+    private let store = OfflineStore.shared
+
+    private var isLocalMode: Bool {
+        localSyncedAt != nil && localCommuneCode == selectedCommune?.code
+    }
+
+    private var filteredLocalLots: [TaskDetail] {
+        let query = OfflineStore.fold(searchText.trimmingCharacters(in: .whitespaces))
+        return localLots.filter { item in
+            if let statusFilter, item.status?.original != statusFilter.rawValue {
+                return false
+            }
+            if query.isEmpty { return true }
+            let haystack = OfflineStore.fold(
+                [item.lot?.code, item.lot?.owner?.value,
+                 item.lot?.tt?.value.map(String.init),
+                 item.landUseStatusDataId.map(String.init)]
+                    .compactMap { $0 }.joined(separator: " "))
+            return haystack.contains(query)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 filterBar
+                syncBar
                 if let errorMessage {
                     ErrorBanner(message: errorMessage).padding(.horizontal)
                 }
@@ -55,8 +90,15 @@ struct SurveyListView: View {
             }
             .navigationTitle("Bắt đầu khảo sát")
             .searchable(text: $searchText, prompt: "Tìm mã lô, chủ vườn…")
-            .onSubmit(of: .search) { Task { await reload() } }
+            .onSubmit(of: .search) {
+                if !isLocalMode { Task { await reload() } }
+            }
             .task { await loadProvinces() }
+            .onChange(of: sync.lotsPhase) { _, phase in
+                if phase == .done, sync.lotsSyncCommune == selectedCommune?.code {
+                    Task { await loadLocalLots() }
+                }
+            }
         }
     }
 
@@ -73,7 +115,8 @@ struct SurveyListView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .onChange(of: selectedProvince) { _, _ in
                     selectedCommune = selectedProvince?.communes?.first
-                    Task { await reload() }
+                    saveSelection()
+                    Task { await communeChanged() }
                 }
 
                 Picker("Xã", selection: $selectedCommune) {
@@ -85,7 +128,8 @@ struct SurveyListView: View {
                 .pickerStyle(.menu)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .onChange(of: selectedCommune) { _, _ in
-                    Task { await reload() }
+                    saveSelection()
+                    Task { await communeChanged() }
                 }
             }
 
@@ -93,12 +137,12 @@ struct SurveyListView: View {
                 HStack(spacing: 8) {
                     filterChip(title: "Tất cả", isOn: statusFilter == nil) {
                         statusFilter = nil
-                        Task { await reload() }
+                        if !isLocalMode { Task { await reload() } }
                     }
                     ForEach(SurveyStatus.allCases) { status in
                         filterChip(title: status.label, isOn: statusFilter == status) {
                             statusFilter = status
-                            Task { await reload() }
+                            if !isLocalMode { Task { await reload() } }
                         }
                     }
                 }
@@ -106,6 +150,41 @@ struct SurveyListView: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
+        .background(Color(.secondarySystemBackground))
+    }
+
+    private var syncBar: some View {
+        HStack(spacing: 8) {
+            if case .running(let page, let totalPages, let scanned, _) = sync.lotsPhase,
+               sync.lotsSyncCommune == selectedCommune?.code {
+                ProgressView()
+                Text("Đang đồng bộ trang \(page)/\(totalPages) — \(scanned) lô…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Hủy", role: .destructive) { sync.cancelLotsSync() }
+                    .font(.caption.weight(.semibold))
+            } else {
+                Label(isLocalMode
+                      ? "Dữ liệu trên máy · đồng bộ \(Fmt.dateTime(localSyncedAt))"
+                      : "Chưa đồng bộ xã này về máy",
+                      systemImage: isLocalMode ? "internaldrive.fill" : "icloud.and.arrow.down")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    guard let province = selectedProvince,
+                          let commune = selectedCommune else { return }
+                    sync.syncLots(provinceCode: province.code, communeCode: commune.code)
+                } label: {
+                    Label("Đồng bộ", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.caption.weight(.semibold))
+                }
+                .disabled(selectedCommune == nil || sync.isSyncingLots)
+            }
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 6)
         .background(Color(.secondarySystemBackground))
     }
 
@@ -123,7 +202,28 @@ struct SurveyListView: View {
 
     private var lotList: some View {
         List {
-            if isLoading && lots.isEmpty {
+            if isLocalMode {
+                let filtered = filteredLocalLots
+                if filtered.isEmpty {
+                    ContentUnavailableView(
+                        "Không có lô nào khớp",
+                        systemImage: "map",
+                        description: Text("Thử bỏ bộ lọc trạng thái hoặc đổi từ khóa tìm kiếm.")
+                    )
+                } else {
+                    Section {
+                        ForEach(filtered) { item in
+                            NavigationLink {
+                                LotDetailView(item: item)
+                            } label: {
+                                LotRow(item: item)
+                            }
+                        }
+                    } header: {
+                        Text("Tổng \(filtered.count)/\(localLots.count) lô trên máy")
+                    }
+                }
+            } else if isLoading && lots.isEmpty {
                 LoadingRow(text: "Đang tải danh sách lô…")
             } else if lots.isEmpty {
                 ContentUnavailableView(
@@ -161,25 +261,99 @@ struct SurveyListView: View {
             }
         }
         .listStyle(.plain)
-        .refreshable { await reload() }
+        .refreshable {
+            if isLocalMode {
+                await loadLocalLots()
+            } else {
+                await reload()
+            }
+        }
     }
 
     // MARK: - Loading
 
     private func loadProvinces() async {
+        // Cached province/commune list first so the screen (and any synced
+        // lots) appear instantly, even offline; then refresh online.
+        let cached = store.cachedProvinces()
+        if !cached.isEmpty && provinces.isEmpty {
+            provinces = cached
+            applySavedSelection()
+            await communeChanged()
+        }
         do {
-            let result: [Province] = try await APIClient.shared.get(
-                "/api/provinces/list", query: ["survey_access": "1"]
-            )
-            provinces = result
-            if selectedProvince == nil {
-                selectedProvince = result.first
-                selectedCommune = result.first?.communes?.first
-                await reload()
+            let data = try await APIClient.shared.getRaw(
+                "/api/provinces/list", query: ["survey_access": "1"])
+            let fresh = OfflineStore.decodeProvinces(data)
+            guard !fresh.isEmpty else { return }
+            let firstLoad = provinces.isEmpty
+            provinces = fresh
+            store.cacheProvinces(rawJSON: data)
+            if firstLoad {
+                applySavedSelection()
+                await communeChanged()
+            } else {
+                // Keep current selection if it still exists in the fresh list.
+                if let current = selectedCommune,
+                   let province = fresh.first(where: { $0.code == selectedProvince?.code }),
+                   let commune = province.communes?.first(where: { $0.code == current.code }) {
+                    selectedProvince = province
+                    selectedCommune = commune
+                }
             }
         } catch {
-            errorMessage = error.localizedDescription
+            if provinces.isEmpty {
+                errorMessage = error.localizedDescription
+            }
         }
+    }
+
+    private func applySavedSelection() {
+        let savedProvince = store.meta(OfflineStore.MetaKey.selectedProvince)
+        let savedCommune = store.meta(OfflineStore.MetaKey.selectedCommune)
+        selectedProvince = provinces.first(where: { $0.code == savedProvince }) ?? provinces.first
+        let communes = selectedProvince?.communes ?? []
+        selectedCommune = communes.first(where: { $0.code == savedCommune }) ?? communes.first
+        saveSelection()
+    }
+
+    private func saveSelection() {
+        store.saveSelection(provinceCode: selectedProvince?.code,
+                            communeCode: selectedCommune?.code,
+                            communeName: selectedCommune?.name)
+    }
+
+    private func communeChanged() async {
+        await loadLocalLots()
+        if !isLocalMode {
+            await reload()
+        }
+    }
+
+    private func loadLocalLots() async {
+        guard let commune = selectedCommune else {
+            localLots = []
+            localCommuneCode = nil
+            localSyncedAt = nil
+            return
+        }
+        let syncedAt = store.lotsSyncedAt(communeCode: commune.code)
+        guard syncedAt != nil else {
+            localLots = []
+            localCommuneCode = commune.code
+            localSyncedAt = nil
+            return
+        }
+        let code = commune.code
+        let store = self.store
+        let loaded = await Task.detached(priority: .userInitiated) { [store] in
+            store.allLots(communeCode: code)
+        }.value
+        // Selection may have changed while decoding.
+        guard selectedCommune?.code == code else { return }
+        localLots = loaded
+        localCommuneCode = code
+        localSyncedAt = syncedAt
     }
 
     private func query(page: Int) -> [String: String] {
