@@ -24,6 +24,12 @@ struct GardenFormView: View {
     @State private var rice = AreaInput()
     @State private var other = AreaInput()
 
+    /// Full garden fetched from /api/garden/show before editing. The garden
+    /// embedded in lot detail may lack fields; saving from it would PATCH
+    /// nulls over real server data, so save stays blocked until this loads.
+    @State private var freshGarden: Garden?
+    @State private var isLoadingFresh = true
+    @State private var freshLoadFailed = false
     @State private var isSaving = false
     @State private var errorMessage: String?
     @State private var infoMessage: String?
@@ -160,6 +166,14 @@ struct GardenFormView: View {
                 }
             }
 
+            if freshLoadFailed {
+                Section {
+                    Label("Chưa tải được dữ liệu vườn mới nhất từ máy chủ nên chưa lưu được, tránh ghi đè mất dữ liệu cũ. Kiểm tra mạng rồi mở lại màn hình này.",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                }
+            }
+
             Section {
                 Button {
                     Task { await save() }
@@ -170,12 +184,13 @@ struct GardenFormView: View {
                         Text("Lưu bước 2").frame(maxWidth: .infinity)
                     }
                 }
-                .disabled(isSaving)
+                .disabled(isSaving || isLoadingFresh || freshLoadFailed)
             }
         }
         .navigationTitle("Bước 2 — \(lotCode)")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear(perform: populate)
+        .task { await loadFreshGarden() }
     }
 
     private func pickerLabel(title: String, farmer: Farmer?, fallbackId: Int?) -> some View {
@@ -214,7 +229,24 @@ struct GardenFormView: View {
             .reduce(0, +)
     }
 
-    private func populate() {
+    private func loadFreshGarden() async {
+        isLoadingFresh = true
+        defer { isLoadingFresh = false }
+        do {
+            let fresh: Garden = try await APIClient.shared.get(
+                "/api/garden/show", query: ["id": "\(garden.id)"]
+            )
+            freshGarden = fresh
+            freshLoadFailed = false
+            populate(from: fresh)
+        } catch {
+            freshLoadFailed = true
+        }
+    }
+
+    private func populate() { populate(from: garden) }
+
+    private func populate(from garden: Garden) {
         owner = garden.owner
         farmer = garden.farmer
         landLegalStatus = garden.landLegalStatus ?? ""
@@ -261,15 +293,16 @@ struct GardenFormView: View {
                 : value.trimmingCharacters(in: .whitespaces)
         }
 
+        let base = freshGarden ?? garden
         // gardenForm shape exactly as the web sends it.
         let body: [String: Any] = [
-            "id": garden.id,
-            "land_use_status_data_id": intOrNull(garden.landUseStatusDataId ?? garden.tt?.value),
-            "spatial_mode": garden.spatialMode ?? "polygon",
-            "owner_id": intOrNull(owner?.id ?? garden.ownerId?.value),
-            "farmer_id": intOrNull(farmer?.id ?? garden.farmerId?.value),
-            "lat": num(garden.lat?.value),
-            "lon": num(garden.lon?.value),
+            "id": base.id,
+            "land_use_status_data_id": intOrNull(base.landUseStatusDataId ?? base.tt?.value),
+            "spatial_mode": base.spatialMode ?? "polygon",
+            "owner_id": intOrNull(owner?.id ?? base.ownerId?.value),
+            "farmer_id": intOrNull(farmer?.id ?? base.farmerId?.value),
+            "lat": num(base.lat?.value),
+            "lon": num(base.lon?.value),
             "land_type": strOrNull(landType),
             "village": strOrNull(village),
             "total_area": num(totalArea ?? (breakdownSumHa > 0 ? breakdownSumHa : nil)),
