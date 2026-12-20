@@ -50,6 +50,12 @@ struct FarmerFormView: View {
                 TextField("Ghi chú", text: $note, axis: .vertical)
                     .lineLimit(2...4)
             }
+            if let validationHint {
+                Section {
+                    Label(validationHint, systemImage: "exclamationmark.circle.fill")
+                        .foregroundStyle(.orange)
+                }
+            }
             if let errorMessage {
                 Section {
                     ErrorBanner(message: errorMessage)
@@ -75,10 +81,24 @@ struct FarmerFormView: View {
         .task { await loadProvinces() }
     }
 
+    /// Digits only, for phone/CCCD validation + normalization.
+    private var phoneDigits: String { phone.filter(\.isNumber) }
+    private var citizenDigits: String { citizenId.filter(\.isNumber) }
+
+    private var validationHint: String? {
+        if !phone.isEmpty, !(9...11).contains(phoneDigits.count) {
+            return "Số điện thoại cần 9–11 chữ số."
+        }
+        if !citizenId.isEmpty, citizenDigits.count != 9, citizenDigits.count != 12 {
+            return "Số CCCD/CMND cần 9 hoặc 12 chữ số."
+        }
+        return nil
+    }
+
     private var isValid: Bool {
         !name.trimmingCharacters(in: .whitespaces).isEmpty
-            && !phone.trimmingCharacters(in: .whitespaces).isEmpty
-            && !citizenId.trimmingCharacters(in: .whitespaces).isEmpty
+            && (9...11).contains(phoneDigits.count)
+            && (citizenDigits.count == 9 || citizenDigits.count == 12)
             && selectedProvince != nil
             && selectedCommune != nil
     }
@@ -96,8 +116,18 @@ struct FarmerFormView: View {
             provinces = result
         }
         if selectedProvince == nil {
-            selectedProvince = provinces.first
-            selectedCommune = provinces.first?.communes?.first
+            // Preselect the working commune (saved selection), else Lâm Đồng
+            // (code 26) — never an arbitrary first province/commune, which
+            // could silently file the farmer under the wrong commune.
+            let store = OfflineStore.shared
+            let savedProvince = store.meta(OfflineStore.MetaKey.selectedProvince)
+            let savedCommune = store.meta(OfflineStore.MetaKey.selectedCommune)
+            selectedProvince = provinces.first(where: { $0.code == savedProvince })
+                ?? provinces.first(where: { $0.code == "26" })
+                ?? provinces.first
+            let communes = selectedProvince?.communes ?? []
+            selectedCommune = communes.first(where: { $0.code == savedCommune })
+                ?? communes.first
         }
     }
 
@@ -110,8 +140,8 @@ struct FarmerFormView: View {
         let body: [String: Any] = [
             "_method": "POST",
             "name": name.trimmingCharacters(in: .whitespaces),
-            "phone": phone.trimmingCharacters(in: .whitespaces),
-            "citizen_identification_number": citizenId.trimmingCharacters(in: .whitespaces),
+            "phone": phoneDigits,
+            "citizen_identification_number": citizenDigits,
             "address": address.trimmingCharacters(in: .whitespaces),
             "province_c": selectedProvince?.code ?? "",
             "commune_c": selectedCommune?.code ?? "",
@@ -137,9 +167,26 @@ struct FarmerPickerView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var searchText = ""
     @State private var farmers: [Farmer] = []
+    /// Synced commune farmers, when present: search runs on-device,
+    /// instant and offline — the common field case.
+    @State private var localFarmers: [Farmer] = []
+    @State private var localIndex: [Int: String] = [:]
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var showAddForm = false
+    @State private var searchTask: Task<Void, Never>?
+
+    private var hasLocalData: Bool { !localFarmers.isEmpty }
+
+    private var displayedFarmers: [Farmer] {
+        guard hasLocalData else { return farmers }
+        let query = OfflineStore.fold(
+            searchText.trimmingCharacters(in: .whitespaces))
+        guard !query.isEmpty else { return Array(localFarmers.prefix(50)) }
+        return localFarmers.filter {
+            (localIndex[$0.id] ?? "").contains(query)
+        }
+    }
 
     var body: some View {
         List {
@@ -148,16 +195,23 @@ struct FarmerPickerView: View {
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
             }
-            if isLoading && farmers.isEmpty {
+            if hasLocalData {
+                Label("Đang tìm trong danh sách nông hộ trên máy (offline).",
+                      systemImage: "internaldrive.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .listRowBackground(Color.clear)
+            }
+            if isLoading && displayedFarmers.isEmpty {
                 LoadingRow(text: "Đang tìm nông dân…")
-            } else if farmers.isEmpty {
+            } else if displayedFarmers.isEmpty {
                 ContentUnavailableView(
                     "Không tìm thấy nông dân",
                     systemImage: "person.crop.circle.badge.questionmark",
                     description: Text("Thử tìm theo tên, số điện thoại hoặc CCCD, hoặc thêm nông hộ mới.")
                 )
             } else {
-                ForEach(farmers) { farmer in
+                ForEach(displayedFarmers) { farmer in
                     Button {
                         onPick(farmer)
                         dismiss()
@@ -171,7 +225,17 @@ struct FarmerPickerView: View {
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "Tên, SĐT hoặc CCCD…")
-        .onSubmit(of: .search) { Task { await search() } }
+        .onSubmit(of: .search) { if !hasLocalData { Task { await search() } } }
+        .onChange(of: searchText) { _, _ in
+            // Online search-as-you-type, debounced; local search is instant.
+            guard !hasLocalData else { return }
+            searchTask?.cancel()
+            searchTask = Task {
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                guard !Task.isCancelled else { return }
+                await search()
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -189,7 +253,27 @@ struct FarmerPickerView: View {
                 }
             }
         }
-        .task { await search() }
+        .task {
+            await loadLocalFarmers()
+            if !hasLocalData { await search() }
+        }
+    }
+
+    private func loadLocalFarmers() async {
+        let store = OfflineStore.shared
+        guard let commune = store.meta(OfflineStore.MetaKey.farmersCommune),
+              store.metaDate(OfflineStore.MetaKey.farmersSyncedAt) != nil
+        else { return }
+        let loaded = await Task.detached(priority: .userInitiated) { [store] in
+            store.allFarmers(communeCode: commune)
+        }.value
+        localFarmers = loaded
+        localIndex = Dictionary(loaded.map { farmer in
+            (farmer.id, OfflineStore.fold(
+                [farmer.name, farmer.phone,
+                 farmer.citizenIdentificationNumber, farmer.code]
+                    .compactMap { $0 }.joined(separator: " ")))
+        }, uniquingKeysWith: { first, _ in first })
     }
 
     private func search() async {

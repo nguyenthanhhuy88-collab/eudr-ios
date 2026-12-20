@@ -17,7 +17,11 @@ final class APIClient {
         let config = URLSessionConfiguration.default
         config.httpCookieStorage = .shared
         config.httpCookieAcceptPolicy = .always
+        // Field use on weak 5G: fail in reasonable time instead of hanging
+        // on a spinner; never wait indefinitely for connectivity to return.
         config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 90
+        config.waitsForConnectivity = false
         session = URLSession(configuration: config)
     }
 
@@ -45,7 +49,7 @@ final class APIClient {
                 let short = detail.count > 160 ? String(detail.prefix(160)) + "…" : detail
                 return "Không đọc được dữ liệu từ máy chủ. (\(short))"
             case .network(let error):
-                return "Lỗi kết nối: \(error.localizedDescription)"
+                return Self.networkMessage(error)
             }
         }
 
@@ -53,6 +57,40 @@ final class APIClient {
         var isRateLimited: Bool {
             if case .http(429) = self { return true }
             return false
+        }
+
+        /// Transient connection problem worth retrying (weak field signal).
+        var isTransientNetwork: Bool {
+            guard case .network(let error) = self,
+                  let urlError = error as? URLError else { return false }
+            switch urlError.code {
+            case .timedOut, .networkConnectionLost, .notConnectedToInternet,
+                 .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+                 .dataNotAllowed, .internationalRoamingOff:
+                return true
+            default:
+                return false
+            }
+        }
+
+        /// Vietnamese, field-friendly connection error (URLError's own
+        /// localizedDescription is English on many devices).
+        static func networkMessage(_ error: Error) -> String {
+            guard let urlError = error as? URLError else {
+                return "Lỗi kết nối: \(error.localizedDescription)"
+            }
+            switch urlError.code {
+            case .notConnectedToInternet, .dataNotAllowed:
+                return "Không có kết nối mạng. Kiểm tra sóng/4G-5G rồi thử lại; dữ liệu đã đồng bộ trên máy vẫn dùng được."
+            case .timedOut:
+                return "Kết nối quá chậm, máy chủ không phản hồi kịp. Thử lại khi sóng tốt hơn."
+            case .networkConnectionLost:
+                return "Mất kết nối giữa chừng. Thử lại giúp mình."
+            case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                return "Không kết nối được tới máy chủ hệ thống. Kiểm tra mạng rồi thử lại."
+            default:
+                return "Lỗi kết nối: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -293,7 +331,7 @@ final class APIClient {
             || finalPath == "/sign-in" || finalPath == "/login"
             || (looksLikeHTML && method == "GET" && path.hasPrefix("/api"))
         if sessionGone {
-            if allowRetry, try await silentRelogin() {
+            if allowRetry, await silentRelogin() {
                 return try await requestData(method: method, path: path, query: query,
                                              jsonBody: jsonBody, allowRetry: false)
             }
@@ -313,14 +351,33 @@ final class APIClient {
         return data
     }
 
-    private func silentRelogin() async throws -> Bool {
-        guard let creds = Keychain.load() else { return false }
-        do {
-            try await login(email: creds.email, password: creds.password)
-            return true
-        } catch {
-            return false
+    /// In-flight silent re-login, shared so parallel requests that all hit
+    /// an expired session trigger ONE login instead of racing each other
+    /// (racing logins can invalidate each other's cookies/CSRF).
+    private var reloginTask: (id: UUID, task: Task<Bool, Never>)?
+    private let reloginLock = NSLock()
+
+    private func silentRelogin() async -> Bool {
+        let entry: (id: UUID, task: Task<Bool, Never>) = reloginLock.withLock {
+            if let existing = reloginTask { return existing }
+            let created = Task<Bool, Never> { [weak self] in
+                guard let self, let creds = Keychain.load() else { return false }
+                do {
+                    try await self.login(email: creds.email, password: creds.password)
+                    return true
+                } catch {
+                    return false
+                }
+            }
+            let entry = (id: UUID(), task: created)
+            reloginTask = entry
+            return entry
         }
+        let result = await entry.task.value
+        reloginLock.withLock {
+            if reloginTask?.id == entry.id { reloginTask = nil }
+        }
+        return result
     }
 
     private func fetchHTML(path: String) async throws -> String {
@@ -333,6 +390,11 @@ final class APIClient {
     private func perform(_ request: URLRequest) async throws -> (Data, URLResponse) {
         do {
             return try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            // View disappeared / sync cancelled: not a user-facing error.
+            throw CancellationError()
         } catch {
             throw APIError.network(error)
         }

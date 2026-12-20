@@ -133,13 +133,14 @@ final class CadastralTileOverlay: MKTileOverlay {
                 for part in row.parts {
                     let cgPath = CGMutablePath()
                     for ring in part where ring.count >= 3 {
-                        for (i, point) in ring.enumerated() {
+                        var started = false
+                        for point in ring where point.count >= 2 {
                             let px = Self.pixel(point: point, tile: path,
                                                 renderSize: size)
-                            if i == 0 { cgPath.move(to: px) }
+                            if !started { cgPath.move(to: px); started = true }
                             else { cgPath.addLine(to: px) }
                         }
-                        cgPath.closeSubpath()
+                        if started { cgPath.closeSubpath() }
                     }
                     if cgPath.isEmpty { continue }
                     cg.addPath(cgPath)

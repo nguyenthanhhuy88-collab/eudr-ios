@@ -256,10 +256,15 @@ final class TilePackManager: ObservableObject {
 
     private static func fetchTile(_ tile: TileMath.Tile) async -> Bool {
         do {
-            let (data, response) = try await URLSession.shared.data(
-                from: TileStore.remoteURL(z: tile.z, x: tile.x, y: tile.y))
+            var request = URLRequest(
+                url: TileStore.remoteURL(z: tile.z, x: tile.x, y: tile.y))
+            request.timeoutInterval = 20
+            let (data, response) = try await URLSession.shared.data(for: request)
+            // Esri "no imagery" placeholders are small; real JPEGs start
+            // with FFD8. Never store a placeholder as if it were imagery.
             guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                  !data.isEmpty else { return false }
+                  data.count > 1024,
+                  data.starts(with: [0xFF, 0xD8]) else { return false }
             let url = TileStore.fileURL(z: tile.z, x: tile.x, y: tile.y)
             try FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -297,7 +302,7 @@ final class OfflineTileOverlay: MKTileOverlay {
         let remote = TileStore.remoteURL(z: path.z, x: path.x, y: path.y)
         URLSession.shared.dataTask(with: remote) { data, response, error in
             if let http = response as? HTTPURLResponse, http.statusCode == 200,
-               let data, data.count > 1024 {
+               let data, data.count > 1024, data.starts(with: [0xFF, 0xD8]) {
                 // Cache-on-browse: every tile viewed is kept in the app's
                 // offline store, so revisiting an area needs no download.
                 try? FileManager.default.createDirectory(

@@ -19,6 +19,9 @@ struct ReviewView: View {
     @State private var isLoading = false
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
+    /// True when showing on-device lots because the online load failed.
+    @State private var showingLocalFallback = false
+    private let store = OfflineStore.shared
 
     var body: some View {
         NavigationStack {
@@ -26,6 +29,14 @@ struct ReviewView: View {
                 filterBar
                 if let errorMessage {
                     ErrorBanner(message: errorMessage).padding(.horizontal)
+                }
+                if showingLocalFallback {
+                    Label("Đang hiển thị dữ liệu trên máy (chưa cập nhật mới nhất). Kéo xuống để thử tải lại.",
+                          systemImage: "internaldrive.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal)
+                        .padding(.vertical, 4)
                 }
                 lotList
             }
@@ -132,17 +143,36 @@ struct ReviewView: View {
     }
 
     private func loadProvinces() async {
+        // Cached province/commune list first so filters work offline too.
+        let cached = store.cachedProvinces()
+        if !cached.isEmpty && provinces.isEmpty {
+            provinces = cached
+            selectedProvince = cached.first(
+                where: { $0.code == store.meta(OfflineStore.MetaKey.selectedProvince) })
+                ?? cached.first
+            if let savedCommune = store.meta(OfflineStore.MetaKey.selectedCommune) {
+                selectedCommune = selectedProvince?.communes?.first(
+                    where: { $0.code == savedCommune })
+            }
+            await reload()
+        }
         do {
-            let result: [Province] = try await APIClient.shared.get(
-                "/api/provinces/list", query: ["survey_access": "1"]
-            )
-            provinces = result
-            if selectedProvince == nil {
-                selectedProvince = result.first
+            let data = try await APIClient.shared.getRaw(
+                "/api/provinces/list", query: ["survey_access": "1"])
+            let fresh = OfflineStore.decodeProvinces(data)
+            guard !fresh.isEmpty else { return }
+            let firstLoad = provinces.isEmpty
+            provinces = fresh
+            store.cacheProvinces(rawJSON: data)
+            if firstLoad {
+                selectedProvince = fresh.first
                 await reload()
             }
+        } catch is CancellationError {
         } catch {
-            errorMessage = error.localizedDescription
+            if provinces.isEmpty {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -173,8 +203,30 @@ struct ReviewView: View {
             page = result.currentPage
             lastPage = result.lastPage
             total = result.total
+            showingLocalFallback = false
+        } catch is CancellationError {
         } catch {
-            errorMessage = error.localizedDescription
+            // Offline fallback: synced lots of the selected commune,
+            // filtered to the chosen status — better than an empty tab
+            // in the field. Only when a commune is picked (local data is
+            // per-commune).
+            if let commune = selectedCommune,
+               store.lotsSyncedAt(communeCode: commune.code) != nil {
+                let code = commune.code
+                let status = statusFilter.rawValue
+                let store = self.store
+                let local = await Task.detached(priority: .userInitiated) { [store] in
+                    store.allLots(communeCode: code)
+                        .filter { $0.status?.original == status }
+                }.value
+                lots = local
+                page = 1
+                lastPage = 1
+                total = local.count
+                showingLocalFallback = true
+            } else {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 

@@ -237,7 +237,7 @@ extension LotData {
     ) -> String? {
         if let s = try? c.decodeIfPresent(String.self, forKey: key) { return s }
         if let n = try? c.decodeIfPresent(FlexibleInt.self, forKey: key),
-           let value = n?.value { return String(value) }
+           let value = n.value { return String(value) }
         return nil
     }
 }

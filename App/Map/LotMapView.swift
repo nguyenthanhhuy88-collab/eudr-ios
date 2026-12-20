@@ -73,6 +73,8 @@ struct LotMapView: UIViewRepresentable {
     var onLiveVertices: (([CLLocationCoordinate2D]?) -> Void)?
     /// Current map center (for crosshair "Thêm điểm" pattern).
     var onCenterChange: ((CLLocationCoordinate2D) -> Void)?
+    /// MapKit dropped follow mode (user panned): keep the toggle honest.
+    var onFollowChanged: ((Bool) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -125,9 +127,12 @@ struct LotMapView: UIViewRepresentable {
         private var centerAnnotation: CenterAnnotation?
 
         private var lastVertices: [CLLocationCoordinate2D] = []
-        private var lastBoundaryCount = -1
+        private var lastBoundaryKey = ""
         private var lastShowBoundary: Bool?
-        private var lastReferenceCount = -1
+        private var lastReferenceKey = ""
+        /// Region fitted to the lot geometry at least once. Detail loads
+        /// async, so the first sync often has no geometry to fit yet.
+        private var didFitToLot = false
         private var lastCenter: CLLocationCoordinate2D?
         private var lastMode: MapMode?
         private var lastMapType: MKMapType?
@@ -206,8 +211,9 @@ struct LotMapView: UIViewRepresentable {
                 }
             }
 
-            if lastBoundaryCount != view.boundaryRings.count || lastShowBoundary != view.showBoundary {
-                lastBoundaryCount = view.boundaryRings.count
+            let boundaryKey = Self.ringsKey(view.boundaryRings)
+            if lastBoundaryKey != boundaryKey || lastShowBoundary != view.showBoundary {
+                lastBoundaryKey = boundaryKey
                 lastShowBoundary = view.showBoundary
                 map.removeOverlays(boundaryOverlays)
                 boundaryOverlays = view.showBoundary
@@ -218,8 +224,9 @@ struct LotMapView: UIViewRepresentable {
                 map.addOverlays(boundaryOverlays)
             }
 
-            if lastReferenceCount != view.referenceRings.count {
-                lastReferenceCount = view.referenceRings.count
+            let referenceKey = Self.ringsKey(view.referenceRings)
+            if lastReferenceKey != referenceKey {
+                lastReferenceKey = referenceKey
                 map.removeOverlays(referenceOverlays)
                 referenceOverlays = view.referenceRings
                     .filter { $0.count >= 3 }
@@ -256,6 +263,13 @@ struct LotMapView: UIViewRepresentable {
 
             if forceRegionFit || lastRegionKey != view.regionKey {
                 lastRegionKey = view.regionKey
+                didFitToLot = false
+                fitRegion(on: map, view: view)
+            } else if !didFitToLot,
+                      view.vertices.count >= 2
+                        || (view.referenceRings.first?.count ?? 0) >= 2 {
+                // Geometry arrived after first sync (async detail load):
+                // fit once now. Later syncs never yank the user's pan/zoom.
                 fitRegion(on: map, view: view)
             }
 
@@ -349,6 +363,7 @@ struct LotMapView: UIViewRepresentable {
         private func fitRegion(on map: MKMapView, view: LotMapView) {
             let focus = view.vertices.isEmpty ? (view.referenceRings.first ?? []) : view.vertices
             if focus.count >= 2 {
+                didFitToLot = true
                 var rect = MKMapRect.null
                 for coord in focus {
                     let point = MKMapPoint(coord)
@@ -358,11 +373,30 @@ struct LotMapView: UIViewRepresentable {
                                           dy: -rect.height * 0.4 - 250)
                 map.setVisibleMapRect(padded, animated: false)
             } else if let center = view.initialCenter ?? focus.first {
+                // Center known but ring not loaded yet: center now, still
+                // refit to the ring when it arrives (didFitToLot stays false
+                // unless this is the initial sync with a known center only).
                 map.setRegion(MKCoordinateRegion(center: center,
                                                  latitudinalMeters: 1000,
                                                  longitudinalMeters: 1000),
                               animated: false)
             }
+        }
+
+        /// Cheap content key for ring sets (count + endpoints), so an
+        /// overlay refresh triggers when geometry changes even if the
+        /// ring count stays the same (e.g. after saving a new boundary).
+        private static func ringsKey(_ rings: [[CLLocationCoordinate2D]]) -> String {
+            var key = "\(rings.count)"
+            for ring in rings {
+                key += "|\(ring.count)"
+                if let first = ring.first, let last = ring.last {
+                    key += String(format: ":%.6f,%.6f-%.6f,%.6f",
+                                  first.latitude, first.longitude,
+                                  last.latitude, last.longitude)
+                }
+            }
+            return key
         }
 
         // MARK: Gestures
@@ -436,7 +470,20 @@ struct LotMapView: UIViewRepresentable {
         // MARK: MKMapViewDelegate
 
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
-            parent.onCenterChange?(mapView.centerCoordinate)
+            // Only crosshair modes consume the center; reporting it always
+            // re-renders SwiftUI on every pan frame for nothing.
+            if parent.mode == .draw || parent.mode == .pickCenter {
+                parent.onCenterChange?(mapView.centerCoordinate)
+            }
+        }
+
+        func mapView(_ mapView: MKMapView,
+                     didChange mode: MKUserTrackingMode, animated: Bool) {
+            let following = mode == .follow || mode == .followWithHeading
+            if following != parent.followUser {
+                lastFollowUser = following
+                parent.onFollowChanged?(following)
+            }
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
@@ -620,6 +667,8 @@ struct LotMapView: UIViewRepresentable {
 
         static func vertexImage(index: Int) -> UIImage {
             if let cached = vertexImageCache[index] { return cached }
+            // Bound the cache: a 500-vertex lot shouldn't pin 500 images.
+            if vertexImageCache.count > 300 { vertexImageCache.removeAll() }
             let size = CGSize(width: 32, height: 32)
             let image = UIGraphicsImageRenderer(size: size).image { ctx in
                 let rect = CGRect(x: 2, y: 2, width: 28, height: 28)

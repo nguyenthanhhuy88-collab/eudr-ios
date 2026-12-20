@@ -24,10 +24,35 @@ final class OfflineStore: @unchecked Sendable {
                                            in: .userDomainMask).first!
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let path = dir.appendingPathComponent("offline.sqlite3").path
-        if sqlite3_open(path, &db) != SQLITE_OK {
+        if sqlite3_open(path, &db) != SQLITE_OK || !Self.isUsable(db) {
+            // Corrupt/unreadable offline DB (e.g. app killed mid-write):
+            // contents are a re-syncable cache, so delete and start clean
+            // instead of silently having no offline data forever.
+            if let db { sqlite3_close(db) }
             db = nil
+            let fm = FileManager.default
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                try? fm.removeItem(atPath: path + suffix)
+            }
+            if sqlite3_open(path, &db) != SQLITE_OK {
+                db = nil
+            }
         }
-        queue.sync { createSchema() }
+        queue.sync {
+            // WAL + NORMAL sync: faster bulk writes, safe enough for a cache.
+            exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+            createSchema()
+        }
+    }
+
+    private static func isUsable(_ db: OpaquePointer?) -> Bool {
+        guard let db else { return false }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "PRAGMA quick_check(1);", -1, &stmt, nil) == SQLITE_OK,
+              sqlite3_step(stmt) == SQLITE_ROW,
+              let text = sqlite3_column_text(stmt, 0) else { return false }
+        return String(cString: text) == "ok"
     }
 
     var databaseFileURL: URL {
@@ -416,7 +441,14 @@ final class OfflineStore: @unchecked Sendable {
     }
 
     private func queryPolygons(_ sql: String, binds: [Bind]) -> [CadastralPolygonData] {
-        let rows: [CadastralPolygonData] = queue.sync {
+        // Collect raw rows inside the queue; JSON-decode rings AFTER
+        // releasing it so other store calls don't block behind the decode
+        // of up to 4,000 polygons on every map tile render.
+        typealias RawRow = (tt: Int, code: String?, communeName: String?,
+                            owner: String?, landType: String?, area: Double?,
+                            statusColor: String?, statusOriginal: String?,
+                            ringsJSON: String)
+        let rows: [RawRow] = queue.sync {
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
@@ -432,10 +464,9 @@ final class OfflineStore: @unchecked Sendable {
                     else { sqlite3_bind_null(stmt, i) }
                 }
             }
-            var result: [CadastralPolygonData] = []
+            var result: [RawRow] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
-                let ringsJSON = columnText(stmt, 8) ?? "[]"
-                result.append(CadastralPolygonData(
+                result.append((
                     tt: Int(sqlite3_column_int64(stmt, 0)),
                     code: columnText(stmt, 1),
                     communeName: columnText(stmt, 2),
@@ -445,12 +476,19 @@ final class OfflineStore: @unchecked Sendable {
                         ? nil : sqlite3_column_double(stmt, 5),
                     statusColor: columnText(stmt, 6),
                     statusOriginal: columnText(stmt, 7),
-                    parts: Self.decodeRings(ringsJSON)
+                    ringsJSON: columnText(stmt, 8) ?? "[]"
                 ))
             }
             return result
         }
-        return rows
+        return rows.map { row in
+            CadastralPolygonData(
+                tt: row.tt, code: row.code, communeName: row.communeName,
+                owner: row.owner, landType: row.landType, area: row.area,
+                statusColor: row.statusColor,
+                statusOriginal: row.statusOriginal,
+                parts: Self.decodeRings(row.ringsJSON))
+        }
     }
 
     /// rings_json → parts → rings → [lon, lat] pairs.

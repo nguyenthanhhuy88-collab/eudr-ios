@@ -54,6 +54,10 @@ struct LotDetailView: View {
     @State private var showInfoSheet = false
 
     @State private var isLoading = false
+    /// Detail load failed (offline/server): garden state is UNKNOWN, so
+    /// starting a survey must stay blocked — the lot may already have a
+    /// garden on the server and re-starting could duplicate/reset it.
+    @State private var loadFailed = false
     @State private var isSaving = false
     @State private var errorMessage: String?
     @State private var infoMessage: String?
@@ -101,7 +105,8 @@ struct LotDetailView: View {
                 onTapIdentify: { coord in Task { await identify(at: coord) } },
                 onSelectVertex: { index in selectedVertex = index },
                 onLiveVertices: { live in liveVertices = live },
-                onCenterChange: { center in mapCenter = center }
+                onCenterChange: { center in mapCenter = center },
+                onFollowChanged: { following in followUser = following }
             )
             .ignoresSafeArea(edges: [.top, .bottom])
 
@@ -543,10 +548,20 @@ struct LotDetailView: View {
 
                 Button {
                     location.requestLocation()
-                    if let coord = location.coordinate {
+                    if let coord = location.coordinate, !location.isStaleFix {
                         centerPoint = coord
-                        infoMessage = "Đã lấy vị trí GPS hiện tại làm tâm vườn."
+                        if let accuracy = location.horizontalAccuracy, accuracy > 30 {
+                            infoMessage = "Đã lấy GPS làm tâm vườn, nhưng sai số đang ±\(Int(accuracy.rounded())) m — chờ vài giây cho GPS ổn định rồi lấy lại sẽ chính xác hơn."
+                        } else if let accuracy = location.horizontalAccuracy {
+                            infoMessage = "Đã lấy vị trí GPS hiện tại làm tâm vườn (sai số ±\(Int(accuracy.rounded())) m)."
+                        } else {
+                            infoMessage = "Đã lấy vị trí GPS hiện tại làm tâm vườn."
+                        }
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    } else if location.authorizationDenied {
+                        errorMessage = "Chưa cấp quyền vị trí GPS cho app. Vào Cài đặt → EUDR Lâm Đồng → Vị trí để bật."
+                    } else if location.coordinate != nil {
+                        infoMessage = "GPS chưa bắt được vị trí mới (đang là vị trí cũ). Ra chỗ thoáng, chờ vài giây rồi bấm lại."
                     } else {
                         infoMessage = "Đang lấy vị trí GPS… bấm lại sau vài giây."
                     }
@@ -568,7 +583,23 @@ struct LotDetailView: View {
 
     @ViewBuilder
     private var primaryActions: some View {
-        if garden == nil {
+        if garden == nil && loadFailed {
+            VStack(spacing: 8) {
+                Text("Chưa tải được chi tiết lô nên chưa biết lô đã có hồ sơ khảo sát hay chưa. Tải lại khi có mạng để tránh tạo trùng hồ sơ.")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    Task { await load() }
+                } label: {
+                    Label("Thử tải lại chi tiết lô", systemImage: "arrow.clockwise")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(isLoading)
+            }
+        } else if garden == nil {
             Button {
                 showStartConfirm = true
             } label: {
@@ -577,7 +608,7 @@ struct LotDetailView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .disabled(isSaving)
+            .disabled(isSaving || isLoading)
         } else if let garden {
             HStack(spacing: 10) {
                 Button {
@@ -780,10 +811,13 @@ struct LotDetailView: View {
                let lon = result.garden?.lon?.value ?? result.lon?.value {
                 centerPoint = CLLocationCoordinate2D(latitude: lat, longitude: lon)
             }
+            loadFailed = false
             refreshLocalPolygons()
             autoSyncPolygons()
             await loadBoundary()
+        } catch is CancellationError {
         } catch {
+            loadFailed = true
             errorMessage = error.localizedDescription
         }
     }

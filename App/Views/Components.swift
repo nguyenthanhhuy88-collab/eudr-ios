@@ -58,8 +58,7 @@ struct DecimalField: View {
                 .frame(maxWidth: 140)
                 .focused($focused)
                 .onChange(of: text) { _, newValue in
-                    let normalized = newValue.replacingOccurrences(of: ",", with: ".")
-                    value = Double(normalized)
+                    value = Self.parse(newValue)
                 }
         }
         .onAppear { syncText() }
@@ -70,12 +69,37 @@ struct DecimalField: View {
 
     private func syncText() {
         if let value {
-            text = value == value.rounded()
-                ? String(format: "%.0f", value)
-                : String(format: "%g", value)
+            // Avoid %g scientific notation for small areas (0.0001 ha).
+            var formatted = String(format: "%.6f", value)
+            while formatted.contains("."), formatted.hasSuffix("0") {
+                formatted.removeLast()
+            }
+            if formatted.hasSuffix(".") { formatted.removeLast() }
+            text = formatted
         } else {
             text = ""
         }
+    }
+
+    /// Parse a number typed the Vietnamese way: comma decimal separator,
+    /// dot as thousands separator ("1.234,5" → 1234.5; "0,35" → 0.35).
+    /// A lone dot stays a decimal point ("0.35" → 0.35).
+    static func parse(_ raw: String) -> Double? {
+        var t = raw.trimmingCharacters(in: .whitespaces)
+            .replacingOccurrences(of: " ", with: "")
+        guard !t.isEmpty else { return nil }
+        if t.contains(","), t.contains(".") {
+            t = t.replacingOccurrences(of: ".", with: "")
+                .replacingOccurrences(of: ",", with: ".")
+        } else if t.contains(",") {
+            t = t.replacingOccurrences(of: ",", with: ".")
+        }
+        // Multiple remaining dots: keep only the last as decimal separator.
+        let parts = t.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count > 2 {
+            t = parts.dropLast().joined() + "." + (parts.last.map(String.init) ?? "")
+        }
+        return Double(t)
     }
 }
 

@@ -23,7 +23,21 @@ struct DashboardView: View {
                 VStack(spacing: 16) {
                     filterCard
                     if let errorMessage {
-                        ErrorBanner(message: errorMessage)
+                        VStack(spacing: 8) {
+                            ErrorBanner(message: errorMessage)
+                            Button {
+                                Task { await load() }
+                            } label: {
+                                Label("Thử tải lại", systemImage: "arrow.clockwise")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isLoading)
+                            if data != nil {
+                                Text("Đang hiển thị số liệu tải lần trước.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     if isLoading && data == nil {
                         LoadingRow()
@@ -61,8 +75,10 @@ struct DashboardView: View {
 
     private var filterCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            DatePicker("Từ ngày", selection: $startDate, displayedComponents: .date)
-            DatePicker("Đến ngày", selection: $endDate, displayedComponents: .date)
+            DatePicker("Từ ngày", selection: $startDate, in: ...endDate,
+                       displayedComponents: .date)
+            DatePicker("Đến ngày", selection: $endDate, in: startDate...,
+                       displayedComponents: .date)
             Toggle("Tính thêm dữ liệu đồng bộ cũ", isOn: $includeLegacy)
             Button {
                 Task { await load() }
@@ -165,6 +181,9 @@ struct DashboardView: View {
         fmt.timeZone = TimeZone(identifier: "Asia/Saigon")
         fmt.dateFormat = "yyyy-MM-dd"
 
+        // Notifications load in parallel — weak signal shouldn't serialize.
+        async let notifications: NotificationSummary? = try? APIClient.shared.get(
+            "/admin/application-notifications")
         do {
             let result: DashboardData = try await APIClient.shared.get(
                 "/personal-task-details",
@@ -175,11 +194,12 @@ struct DashboardView: View {
                 ]
             )
             data = result
+        } catch is CancellationError {
+            // View went away; nothing to report.
         } catch {
             errorMessage = error.localizedDescription
         }
-
-        if let summary: NotificationSummary = try? await APIClient.shared.get("/admin/application-notifications") {
+        if let summary = await notifications {
             notificationCount = summary.count?.value
         }
     }

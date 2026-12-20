@@ -28,6 +28,10 @@ struct GardenFormView: View {
     /// embedded in lot detail may lack fields; saving from it would PATCH
     /// nulls over real server data, so save stays blocked until this loads.
     @State private var freshGarden: Garden?
+    /// populate() from the passed garden runs ONCE: onAppear also fires
+    /// when returning from the farmer picker, and re-populating there
+    /// silently discarded the owner/farmer just picked.
+    @State private var didPopulate = false
     @State private var isLoadingFresh = true
     @State private var freshLoadFailed = false
     @State private var isSaving = false
@@ -45,7 +49,10 @@ struct GardenFormView: View {
             guard let value else { return nil }
             switch unit {
             case "m2": return value / 10_000
-            case "%": return (totalArea ?? 0) * value / 100
+            case "%":
+                // % of an unknown total is unknown — never save it as 0.
+                guard let totalArea, totalArea > 0 else { return nil }
+                return totalArea * value / 100
             default: return value
             }
         }
@@ -168,9 +175,14 @@ struct GardenFormView: View {
 
             if freshLoadFailed {
                 Section {
-                    Label("Chưa tải được dữ liệu vườn mới nhất từ máy chủ nên chưa lưu được, tránh ghi đè mất dữ liệu cũ. Kiểm tra mạng rồi mở lại màn hình này.",
+                    Label("Chưa tải được dữ liệu vườn mới nhất từ máy chủ nên chưa lưu được, tránh ghi đè mất dữ liệu cũ.",
                           systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
+                    Button {
+                        Task { await loadFreshGarden() }
+                    } label: {
+                        Label("Thử tải lại", systemImage: "arrow.clockwise")
+                    }
                 }
             }
 
@@ -189,6 +201,14 @@ struct GardenFormView: View {
         }
         .navigationTitle("Bước 2 — \(lotCode)")
         .navigationBarTitleDisplayMode(.inline)
+        .disabled(isLoadingFresh)
+        .overlay {
+            if isLoadingFresh {
+                LoadingRow(text: "Đang tải dữ liệu vườn mới nhất…")
+                    .padding()
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
         .onAppear(perform: populate)
         .task { await loadFreshGarden() }
     }
@@ -244,7 +264,11 @@ struct GardenFormView: View {
         }
     }
 
-    private func populate() { populate(from: garden) }
+    private func populate() {
+        guard !didPopulate else { return }
+        didPopulate = true
+        populate(from: garden)
+    }
 
     private func populate(from garden: Garden) {
         owner = garden.owner
@@ -271,9 +295,22 @@ struct GardenFormView: View {
     }
 
     private func save() async {
-        isSaving = true
         errorMessage = nil
         infoMessage = nil
+        if isChangeLandUseArea, reasonChange.isEmpty {
+            errorMessage = "Đã bật \"Diện tích thay đổi so với sổ\" thì cần chọn lý do thay đổi."
+            return
+        }
+        if isChangeLandUseArea, reasonChange == "Khác (Nhập lý do)",
+           reasonCustom.trimmingCharacters(in: .whitespaces).isEmpty {
+            errorMessage = "Nhập lý do thay đổi diện tích cụ thể giúp mình."
+            return
+        }
+        if let totalArea, totalArea > 0, breakdownSumHa > totalArea * 1.001 {
+            errorMessage = "Tổng diện tích chi tiết (\(Fmt.ha(breakdownSumHa))) đang lớn hơn tổng diện tích (\(Fmt.ha(totalArea))). Kiểm tra lại số liệu trước khi lưu."
+            return
+        }
+        isSaving = true
         defer { isSaving = false }
 
         let reason: String? = {

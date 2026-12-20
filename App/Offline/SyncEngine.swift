@@ -87,6 +87,9 @@ final class SyncEngine: ObservableObject {
                 await Task.detached { [store = self.store] in
                     store.replaceLots(communeCode: communeCode, records: finalRecords)
                 }.value
+                // Status tints are baked into cached cadastral tiles;
+                // invalidate so the map re-tints with the fresh statuses.
+                CadastralTileOverlay.invalidateCache(communeCode: communeCode)
                 self.lotsPhase = .done
             } catch is CancellationError {
                 self.lotsPhase = .idle
@@ -215,15 +218,25 @@ final class SyncEngine: ObservableObject {
     }
 
     /// Fetch one page; on HTTP 429 wait 5s and retry the same page (max 6).
+    /// Transient network drops (weak field signal) also retry the same page
+    /// with backoff — one dropped page shouldn't kill a long sync.
     private func fetchPageWithBackoff(path: String,
                                       query: [String: String]) async throws -> APIClient.RawPage {
-        var retries = 0
+        var rateLimitRetries = 0
+        var networkRetries = 0
         while true {
             do {
                 return try await api.getRawPage(path, query: query)
-            } catch let error as APIClient.APIError where error.isRateLimited && retries < 6 {
-                retries += 1
+            } catch let error as APIClient.APIError
+                        where error.isRateLimited && rateLimitRetries < 6 {
+                rateLimitRetries += 1
                 try await Task.sleep(nanoseconds: 5_000_000_000)
+                try Task.checkCancellation()
+            } catch let error as APIClient.APIError
+                        where error.isTransientNetwork && networkRetries < 4 {
+                networkRetries += 1
+                let delay = [2, 5, 10, 15][min(networkRetries - 1, 3)]
+                try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
                 try Task.checkCancellation()
             }
         }

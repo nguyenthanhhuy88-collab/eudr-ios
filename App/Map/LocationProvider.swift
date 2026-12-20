@@ -9,6 +9,15 @@ final class LocationProvider: NSObject, ObservableObject, CLLocationManagerDeleg
     @Published var coordinate: CLLocationCoordinate2D?
     @Published var horizontalAccuracy: Double?
     @Published var authorizationDenied = false
+    /// When the current coordinate was actually measured. The seed value
+    /// from `manager.location` can be minutes old (previous session/place),
+    /// so field actions check this before trusting it as "current".
+    private(set) var lastFixDate: Date?
+
+    var fixAgeSeconds: TimeInterval? {
+        lastFixDate.map { Date().timeIntervalSince($0) }
+    }
+    var isStaleFix: Bool { (fixAgeSeconds ?? .infinity) > 60 }
 
     private let manager = CLLocationManager()
     private var wantsUpdates = false
@@ -21,6 +30,7 @@ final class LocationProvider: NSObject, ObservableObject, CLLocationManagerDeleg
         if let last = manager.location {
             coordinate = last.coordinate
             horizontalAccuracy = last.horizontalAccuracy
+            lastFixDate = last.timestamp
         }
     }
 
@@ -62,8 +72,11 @@ final class LocationProvider: NSObject, ObservableObject, CLLocationManagerDeleg
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let last = locations.last, last.horizontalAccuracy >= 0 else { return }
+        // Ignore cached fixes iOS replays on start (old timestamp).
+        guard Date().timeIntervalSince(last.timestamp) < 30 else { return }
         coordinate = last.coordinate
         horizontalAccuracy = last.horizontalAccuracy
+        lastFixDate = last.timestamp
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {

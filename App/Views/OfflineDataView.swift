@@ -18,6 +18,9 @@ struct OfflineDataView: View {
     @State private var errorMessage: String?
     @State private var showDeleteConfirm = false
     @State private var refreshTick = 0
+    /// Cached tile-pack estimate: estimate() enumerates every tile in the
+    /// radius (15 km ≈ tens of thousands) — too heavy to redo per render.
+    @State private var estimateCache: (key: String, tiles: Int, bytes: Int64)?
 
     private let store = OfflineStore.shared
 
@@ -256,6 +259,20 @@ struct OfflineDataView: View {
 
     // MARK: - Offline map
 
+    private func cachedEstimate(center: CLLocationCoordinate2D)
+        -> (tiles: Int, bytes: Int64)? {
+        let key = String(format: "%.4f|%.4f|%.0f",
+                         center.latitude, center.longitude, radiusKm)
+        if let cache = estimateCache, cache.key == key {
+            return (cache.tiles, cache.bytes)
+        }
+        Task { @MainActor in
+            let value = tilePack.estimate(center: center, radiusKm: radiusKm)
+            estimateCache = (key, value.tiles, value.bytes)
+        }
+        return nil
+    }
+
     private var mapCenter: (coordinate: CLLocationCoordinate2D, label: String)? {
         if useGPSCenter, let coord = location.coordinate {
             return (coord, "Vị trí GPS hiện tại")
@@ -302,10 +319,13 @@ struct OfflineDataView: View {
             .pickerStyle(.segmented)
 
             if let center = mapCenter {
-                let estimate = tilePack.estimate(center: center.coordinate, radiusKm: radiusKm)
                 InfoRow(label: "Tâm gói", value: center.label)
-                InfoRow(label: "Ước lượng",
-                        value: "\(estimate.tiles) ô · ~\(Fmt.megabytes(estimate.bytes))")
+                if let estimate = cachedEstimate(center: center.coordinate) {
+                    InfoRow(label: "Ước lượng",
+                            value: "\(estimate.tiles) ô · ~\(Fmt.megabytes(estimate.bytes))")
+                } else {
+                    InfoRow(label: "Ước lượng", value: "Đang tính…")
+                }
             } else {
                 Text("Chưa xác định được tâm gói (xã không có tọa độ tâm). Bật \"Lấy vị trí GPS làm tâm\" khi đang ở khu vực làm việc.")
                     .font(.subheadline).foregroundStyle(.secondary)

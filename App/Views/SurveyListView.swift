@@ -53,6 +53,9 @@ struct SurveyListView: View {
 
     // Offline state
     @State private var localLots: [TaskDetail] = []
+    /// Diacritic-folded search text per lot id, built once at load so
+    /// typing in search doesn't re-fold thousands of rows per keystroke.
+    @State private var localSearchIndex: [Int: String] = [:]
     @State private var localCommuneCode: String?
     @State private var localSyncedAt: Date?
 
@@ -69,12 +72,7 @@ struct SurveyListView: View {
                 return false
             }
             if query.isEmpty { return true }
-            let haystack = OfflineStore.fold(
-                [item.lot?.code, item.lot?.owner?.value,
-                 item.lot?.tt?.value.map(String.init),
-                 item.landUseStatusDataId.map(String.init)]
-                    .compactMap { $0 }.joined(separator: " "))
-            return haystack.contains(query)
+            return (localSearchIndex[item.id] ?? "").contains(query)
         }
     }
 
@@ -352,6 +350,13 @@ struct SurveyListView: View {
         // Selection may have changed while decoding.
         guard selectedCommune?.code == code else { return }
         localLots = loaded
+        localSearchIndex = Dictionary(loaded.map { item in
+            (item.id, OfflineStore.fold(
+                [item.lot?.code, item.lot?.owner?.value,
+                 item.lot?.tt?.value.map(String.init),
+                 item.landUseStatusDataId.map(String.init)]
+                    .compactMap { $0 }.joined(separator: " ")))
+        }, uniquingKeysWith: { first, _ in first })
         localCommuneCode = code
         localSyncedAt = syncedAt
     }

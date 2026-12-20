@@ -311,16 +311,48 @@ struct PlantFormView: View {
     private func loadSeeds() async {
         // ASSUMPTION: seed list filtered by plant_id; response is a bare
         // array or {data: [...]} of {id, name}.
+        let requestedPlantId = plantId
         if let result: [PlantSeed] = try? await APIClient.shared.get(
-            "/api/plant/seed/list", query: ["plant_id": "\(plantId)"]
-        ) {
+            "/api/plant/seed/list", query: ["plant_id": "\(requestedPlantId)"]
+        ), requestedPlantId == plantId {
+            // Guard against out-of-order responses when switching crops fast.
             seeds = result
         }
     }
 
     private func save() async {
-        isSaving = true
         errorMessage = nil
+        // Drop fully-empty rows the user added but never filled — sending
+        // all-null rows can make the server reject the whole save.
+        let filledAges = ages.filter {
+            $0.plantedYear != nil || $0.age != nil
+                || $0.treeQuantity != nil || $0.plantSeedId != nil
+        }
+        let filledOutputs = outputs.filter {
+            $0.year != nil || $0.totalFreshFruitWeight != nil
+                || $0.totalParticleMass != nil || $0.latexMass != nil
+                || $0.impureLatexMass != nil || $0.totalWeight != nil
+                || !$0.note.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        let currentYear = Calendar(identifier: .gregorian)
+            .component(.year, from: Date())
+        for row in filledAges {
+            if let year = row.plantedYear, !(1950...currentYear).contains(year) {
+                errorMessage = "Năm trồng \(year) không hợp lệ (1950–\(currentYear)). Kiểm tra lại cấp tuổi."
+                return
+            }
+            if let age = row.age, !(0...100).contains(age) {
+                errorMessage = "Tuổi cây \(age) không hợp lệ. Kiểm tra lại cấp tuổi."
+                return
+            }
+        }
+        for row in filledOutputs {
+            if let year = row.year, !(1990...currentYear).contains(year) {
+                errorMessage = "Năm sản lượng \(year) không hợp lệ (1990–\(currentYear))."
+                return
+            }
+        }
+        isSaving = true
         defer { isSaving = false }
 
         func num(_ value: Double?) -> Any { value.map { $0 as Any } ?? NSNull() }
@@ -335,7 +367,7 @@ struct PlantFormView: View {
             "intercropping_area": num(intercroppingArea),
             "total_plant": intOrNull(totalPlant),
             "density": num(density),
-            "ages": ages.map { row in
+            "ages": filledAges.map { row in
                 [
                     "planted_year": intOrNull(row.plantedYear),
                     "age": intOrNull(row.age),
@@ -343,7 +375,7 @@ struct PlantFormView: View {
                     "plant_seed_id": intOrNull(row.plantSeedId),
                 ] as [String: Any]
             },
-            "outputs": outputs.map { row in
+            "outputs": filledOutputs.map { row in
                 [
                     "year": intOrNull(row.year),
                     "total_fresh_fruit_weight": num(row.totalFreshFruitWeight),

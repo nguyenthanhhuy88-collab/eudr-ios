@@ -55,6 +55,18 @@ struct ConfirmView: View {
                 }
             }
 
+            if let garden {
+                let warnings = completenessWarnings(garden)
+                if !warnings.isEmpty {
+                    Section("Kiểm tra trước khi gửi") {
+                        ForEach(warnings, id: \.self) { warning in
+                            Label(warning, systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+            }
+
             Section("Cây trồng") {
                 if plants.isEmpty {
                     Text("Chưa khai cây trồng nào.").foregroundStyle(.secondary)
@@ -118,6 +130,27 @@ struct ConfirmView: View {
         }
     }
 
+    /// Soft completeness check: warn, never block — the server decides.
+    private func completenessWarnings(_ garden: Garden) -> [String] {
+        var warnings: [String] = []
+        if garden.ownerId?.value == nil && garden.owner == nil {
+            warnings.append("Chưa chọn người sở hữu (bước 2).")
+        }
+        if garden.farmerId?.value == nil && garden.farmer == nil {
+            warnings.append("Chưa chọn người canh tác (bước 2).")
+        }
+        if garden.lat?.value == nil || garden.lon?.value == nil {
+            warnings.append("Chưa lưu tâm vườn trên bản đồ.")
+        }
+        if (garden.totalArea?.value ?? 0) <= 0 {
+            warnings.append("Chưa có tổng diện tích vườn (bước 2).")
+        }
+        if plants.isEmpty {
+            warnings.append("Chưa khai cây trồng (bước 3).")
+        }
+        return warnings
+    }
+
     private func legalLabel(_ value: String?) -> String {
         switch value {
         case "certified": return "Có giấy chứng nhận QSDĐ"
@@ -131,24 +164,22 @@ struct ConfirmView: View {
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
+        // Parallel: three sequential round-trips hurt on weak signal.
+        async let gardenResult: Garden = APIClient.shared.get(
+            "/api/garden/show", query: ["id": "\(gardenId)"])
+        async let plantsResult: [GardenPlant]? = try? APIClient.shared.get(
+            "/api/garden/plant/list", query: ["garden_id": "\(gardenId)"])
+        async let logsResult: Paginator<GardenLog>? = try? APIClient.shared.getPage(
+            "/api/garden/log/list",
+            query: ["garden_id": "\(gardenId)", "paginate": "1", "page": "1", "per_page": "30"])
         do {
-            garden = try await APIClient.shared.get(
-                "/api/garden/show", query: ["id": "\(gardenId)"]
-            )
+            garden = try await gardenResult
+        } catch is CancellationError {
         } catch {
             errorMessage = error.localizedDescription
         }
-        if let result: [GardenPlant] = try? await APIClient.shared.get(
-            "/api/garden/plant/list", query: ["garden_id": "\(gardenId)"]
-        ) {
-            plants = result
-        }
-        if let page: Paginator<GardenLog> = try? await APIClient.shared.getPage(
-            "/api/garden/log/list",
-            query: ["garden_id": "\(gardenId)", "paginate": "1", "page": "1", "per_page": "30"]
-        ) {
-            logs = page.data
-        }
+        if let result = await plantsResult { plants = result }
+        if let page = await logsResult { logs = page.data }
     }
 
     private func submit() async {

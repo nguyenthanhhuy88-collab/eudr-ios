@@ -23,6 +23,7 @@ struct FarmersView: View {
 
     // Offline state
     @State private var localFarmers: [Farmer] = []
+    @State private var localSearchIndex: [Int: String] = [:]
     @State private var localCommuneCode: String?
     @State private var localCommuneName: String?
     @State private var localSyncedAt: Date?
@@ -36,10 +37,8 @@ struct FarmersView: View {
     private var filteredLocalFarmers: [Farmer] {
         let query = OfflineStore.fold(searchText.trimmingCharacters(in: .whitespaces))
         guard !query.isEmpty else { return localFarmers }
-        return localFarmers.filter { farmer in
-            OfflineStore.fold([farmer.name, farmer.phone,
-                               farmer.citizenIdentificationNumber, farmer.code]
-                .compactMap { $0 }.joined(separator: " ")).contains(query)
+        return localFarmers.filter {
+            (localSearchIndex[$0.id] ?? "").contains(query)
         }
     }
 
@@ -243,6 +242,12 @@ struct FarmersView: View {
             store.allFarmers(communeCode: commune)
         }.value
         localFarmers = loaded
+        localSearchIndex = Dictionary(loaded.map { farmer in
+            (farmer.id, OfflineStore.fold(
+                [farmer.name, farmer.phone,
+                 farmer.citizenIdentificationNumber, farmer.code]
+                    .compactMap { $0 }.joined(separator: " ")))
+        }, uniquingKeysWith: { first, _ in first })
         localCommuneCode = commune
         localCommuneName = store.meta(OfflineStore.MetaKey.farmersCommuneName)
         localSyncedAt = store.metaDate(OfflineStore.MetaKey.farmersSyncedAt)
