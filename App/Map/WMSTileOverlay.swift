@@ -9,7 +9,7 @@ final class WMSTileOverlay: MKTileOverlay {
         canReplaceMapContent = false
         tileSize = CGSize(width: 256, height: 256)
         minimumZ = 10
-        maximumZ = 20
+        maximumZ = 22
     }
 
     convenience init() {

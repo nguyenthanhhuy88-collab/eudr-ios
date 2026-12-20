@@ -20,7 +20,7 @@ final class CadastralTileOverlay: MKTileOverlay {
         canReplaceMapContent = false
         tileSize = CGSize(width: 256, height: 256)
         minimumZ = 12
-        maximumZ = 19
+        maximumZ = 22 // vector-drawn locally, crisp at any zoom; MapKit hides non-base overlays past maximumZ
     }
 
     // MARK: - Cache
