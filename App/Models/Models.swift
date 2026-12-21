@@ -297,6 +297,23 @@ struct TaskDetail: Decodable, Identifiable {
     }
 }
 
+extension TaskDetail {
+    /// Web flags first; status fallback when the flag is absent
+    /// (offline-synced rows may lack them).
+    var canEditSurvey: Bool {
+        if let flag = canEditSurveyResult { return flag.value }
+        switch status?.original {
+        case "pending", "pending_approval", "rejected": return true
+        default: return false
+        }
+    }
+    var canDeleteDraft: Bool {
+        if let flag = canDeleteSurveyDraft { return flag.value }
+        return status?.original == "pending"
+    }
+    var lotCode: String { lot?.code ?? "#\(id)" }
+}
+
 /// Response of GET /api/land-use-status-data/show?id={tt}
 struct LotDetail: Decodable {
     var id: Int

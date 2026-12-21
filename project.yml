@@ -41,8 +41,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.harry.eudr
         PRODUCT_NAME: EUDR
-        MARKETING_VERSION: "1.3.2"
-        CURRENT_PROJECT_VERSION: "11"
+        MARKETING_VERSION: "1.3.3"
+        CURRENT_PROJECT_VERSION: "12"
         INFOPLIST_FILE: App/Info.plist
         GENERATE_INFOPLIST_FILE: "NO"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

@@ -755,7 +755,7 @@ struct LotDetailView: View {
                         Text(reason).foregroundStyle(.red)
                     }
                 }
-                if !readOnly && item.canDeleteSurveyDraft?.value == true {
+                if !readOnly && item.canDeleteDraft {
                     Section {
                         Button(role: .destructive) {
                             showInfoSheet = false

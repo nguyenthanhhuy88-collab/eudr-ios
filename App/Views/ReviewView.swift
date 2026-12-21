@@ -1,12 +1,12 @@
 import SwiftUI
 
-/// Review tab: own lots by status (default "Chờ duyệt"), read-only detail.
+/// Review tab: own lots by status (default "Chờ duyệt") with the same
+/// Chỉnh sửa / Xoá bài actions as the web, gated by the server flags
+/// can_edit_survey_result / can_delete_survey_draft (status fallback).
 ///
 /// NOTE: approve/reject endpoints were not captured from the web system
-/// (/admin/survey-review was not in the HAR), and approval is likely an
-/// approver-role function. This tab therefore lists lots via
-/// GET /api/task/detail/list and opens them read-only. Add approve/reject
-/// actions here once those endpoints are captured.
+/// and approval is likely an approver-role function, so no approve/
+/// reject buttons here.
 struct ReviewView: View {
     @State private var provinces: [Province] = []
     @State private var selectedProvince: Province?
@@ -21,6 +21,10 @@ struct ReviewView: View {
     @State private var errorMessage: String?
     /// True when showing on-device lots because the online load failed.
     @State private var showingLocalFallback = false
+    @State private var editItem: TaskDetail?
+    @State private var deleteItem: TaskDetail?
+    @State private var isDeleting = false
+    @State private var infoMessage: String?
     private let store = OfflineStore.shared
 
     var body: some View {
@@ -29,6 +33,13 @@ struct ReviewView: View {
                 filterBar
                 if let errorMessage {
                     ErrorBanner(message: errorMessage).padding(.horizontal)
+                }
+                if let infoMessage {
+                    Label(infoMessage, systemImage: "checkmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.green)
+                        .padding(.horizontal)
+                        .padding(.vertical, 4)
                 }
                 if showingLocalFallback {
                     Label("Đang hiển thị dữ liệu trên máy (chưa cập nhật mới nhất). Kéo xuống để thử tải lại.",
@@ -42,6 +53,31 @@ struct ReviewView: View {
             }
             .navigationTitle("Duyệt kết quả")
             .task { await loadProvinces() }
+            .sheet(item: $editItem, onDismiss: { Task { await reload() } }) { item in
+                NavigationStack {
+                    LotDetailView(item: item, readOnly: false)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Đóng") { editItem = nil }
+                            }
+                        }
+                }
+            }
+            .confirmationDialog(
+                "Xoá bài khảo sát lô \(deleteItem?.lotCode ?? "")?",
+                isPresented: Binding(
+                    get: { deleteItem != nil },
+                    set: { if !$0 { deleteItem = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Xoá bài", role: .destructive) {
+                    if let item = deleteItem { Task { await deleteDraft(item) } }
+                }
+                Button("Huỷ", role: .cancel) { deleteItem = nil }
+            } message: {
+                Text("Toàn bộ dữ liệu khảo sát của lô này sẽ bị xoá khỏi hệ thống. Không khôi phục được.")
+            }
         }
     }
 
@@ -103,7 +139,7 @@ struct ReviewView: View {
                 Section {
                     ForEach(lots) { item in
                         NavigationLink {
-                            LotDetailView(item: item, readOnly: true)
+                            LotDetailView(item: item, readOnly: !item.canEditSurvey)
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 LotRow(item: item)
@@ -116,6 +152,39 @@ struct ReviewView: View {
                                     Text("Lý do từ chối: \(reason)")
                                         .font(.footnote)
                                         .foregroundStyle(.red)
+                                }
+                            }
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            if item.canDeleteDraft {
+                                Button(role: .destructive) {
+                                    deleteItem = item
+                                } label: {
+                                    Label("Xoá bài", systemImage: "trash")
+                                }
+                            }
+                            if item.canEditSurvey {
+                                Button {
+                                    editItem = item
+                                } label: {
+                                    Label("Chỉnh sửa", systemImage: "pencil")
+                                }
+                                .tint(.blue)
+                            }
+                        }
+                        .contextMenu {
+                            if item.canEditSurvey {
+                                Button {
+                                    editItem = item
+                                } label: {
+                                    Label("Chỉnh sửa", systemImage: "pencil")
+                                }
+                            }
+                            if item.canDeleteDraft {
+                                Button(role: .destructive) {
+                                    deleteItem = item
+                                } label: {
+                                    Label("Xoá bài", systemImage: "trash")
                                 }
                             }
                         }
@@ -227,6 +296,27 @@ struct ReviewView: View {
             } else {
                 errorMessage = error.localizedDescription
             }
+        }
+    }
+
+    private func deleteDraft(_ item: TaskDetail) async {
+        isDeleting = true
+        errorMessage = nil
+        infoMessage = nil
+        defer { isDeleting = false; deleteItem = nil }
+        do {
+            let message = try await APIClient.shared.sendIgnoringData(
+                method: "DELETE",
+                path: "/api/task/detail/survey-draft",
+                query: ["id": "\(item.id)"]
+            )
+            lots.removeAll { $0.id == item.id }
+            total = max(0, total - 1)
+            infoMessage = message ?? "Đã xoá bài khảo sát lô \(item.lotCode)."
+        } catch {
+            // Server message verbatim (e.g. pending_approval lots may be
+            // refused); do not retry other endpoints.
+            errorMessage = error.localizedDescription
         }
     }
 
