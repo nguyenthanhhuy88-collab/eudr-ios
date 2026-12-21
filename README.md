@@ -6,6 +6,7 @@ No third-party dependencies, no web views — the map is native MapKit.
 
 API contract: see [API.md](API.md) (mapped from the web system 2026-12-20).
 
+- **v1.0 (build 13) — bản chính thức đầu tiên (21/12/2026)** — đặt lại số phiên bản; Duyệt kết quả hiện Xoá bài cho lô Đang khảo sát / Chờ duyệt / Từ chối như web.
 - **v1.3.3 (build 12)** — Duyệt kết quả: Chỉnh sửa / Xoá bài như web (swipe + nhấn giữ), theo cờ can_edit_survey_result / can_delete_survey_draft.
 
 ## Features

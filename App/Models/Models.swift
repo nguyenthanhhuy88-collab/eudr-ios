@@ -307,9 +307,16 @@ extension TaskDetail {
         default: return false
         }
     }
+    /// Web allows deleting the survey in these states even when
+    /// can_delete_survey_draft is false/absent (e.g. Chờ duyệt lots),
+    /// so the status check is OR-ed with the server flag. The server
+    /// still has the final say — its error is shown verbatim.
     var canDeleteDraft: Bool {
-        if let flag = canDeleteSurveyDraft { return flag.value }
-        return status?.original == "pending"
+        if canDeleteSurveyDraft?.value == true { return true }
+        switch status?.original {
+        case "pending", "pending_approval", "rejected": return true
+        default: return false
+        }
     }
     var lotCode: String { lot?.code ?? "#\(id)" }
 }
