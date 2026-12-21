@@ -27,6 +27,8 @@ targets:
       properties:
         CFBundleDevelopmentRegion: vi
         CFBundleDisplayName: "EUDR Lâm Đồng"
+        CFBundleShortVersionString: "1.3.3"
+        CFBundleVersion: "12"
         ITSAppUsesNonExemptEncryption: false
         NSLocationWhenInUseUsageDescription: "App dùng vị trí GPS để lấy tâm vườn khảo sát và hiển thị vị trí của bạn trên bản đồ lô đất."
         UIApplicationSceneManifest:
